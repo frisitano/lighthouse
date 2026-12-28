@@ -50,12 +50,38 @@ pub fn is_valid_indexed_attestation<E: EthSpec>(
     };
     check_sorted(&indices)?;
 
+    if let IndexedAttestationRef::Izar(attestation) = indexed_attestation {
+        verify!(
+            attestation.signature.len() == indices.len(),
+            Invalid::BadSignature
+        );
+        if verify_signatures.is_true() {
+            let domain = spec.get_domain(
+                attestation.data.target.epoch,
+                Domain::BeaconAttester,
+                &state.fork(),
+                state.genesis_validators_root(),
+            );
+            let signing_root = attestation.data.signing_root(domain);
+            for (index, signature) in indices.iter().zip(attestation.signature.iter()) {
+                let validator = state.get_izar_validator(*index as usize)?;
+                verify!(
+                    types::pq_verification::verify_xmss(&validator.pubkey, signing_root, signature),
+                    Invalid::BadSignature
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if verify_signatures.is_true() {
         verify!(
             indexed_attestation_signature_set(
                 state,
                 |i| get_pubkey_from_state(state, i),
-                indexed_attestation.signature(),
+                indexed_attestation
+                    .signature()
+                    .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
                 indexed_attestation,
                 spec
             )?

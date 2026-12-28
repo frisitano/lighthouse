@@ -81,6 +81,7 @@ pub enum OpPoolError {
     RewardCacheValidatorUnknown(BeaconStateError),
     RewardCacheOutOfBounds,
     IncorrectOpPoolVariant,
+    UnsupportedIzarAttestation,
     EpochCacheNotInitialized,
     EpochCacheError(EpochCacheError),
     PayloadAttestationBitError,
@@ -304,8 +305,8 @@ impl<E: EthSpec> OperationPool<E> {
     ) -> Result<(), AttestationValidationError> {
         self.attestations
             .write()
-            .insert(attestation, attesting_indices);
-        Ok(())
+            .insert(attestation, attesting_indices)
+            .map_err(|_| BeaconStateError::IncorrectStateVariant.into())
     }
 
     /// Total number of attestations in the pool, including attestations for the same data.
@@ -356,6 +357,9 @@ impl<E: EthSpec> OperationPool<E> {
         spec: &ChainSpec,
     ) -> Result<Vec<Attestation<E>>, OpPoolError> {
         let fork_name = state.fork_name_unchecked();
+        if fork_name.izar_enabled() {
+            return Err(OpPoolError::UnsupportedIzarAttestation);
+        }
         if !matches!(state, BeaconState::Base(_)) {
             // Epoch cache must be initialized to fetch base reward values in the max cover `score`
             // function. Currently max cover ignores items on errors. If epoch cache is not
@@ -1047,8 +1051,9 @@ mod release_tests {
 
             let att1_indices = get_attesting_indices_from_state(&state, att1.to_ref()).unwrap();
             let att2_indices = get_attesting_indices_from_state(&state, att2).unwrap();
-            let att1_split = SplitAttestation::new(att1.clone(), att1_indices);
-            let att2_split = SplitAttestation::new(att2.clone_as_attestation(), att2_indices);
+            let att1_split = SplitAttestation::new(att1.clone(), att1_indices).unwrap();
+            let att2_split =
+                SplitAttestation::new(att2.clone_as_attestation(), att2_indices).unwrap();
 
             assert_eq!(
                 att1.num_set_aggregation_bits(),
@@ -1504,7 +1509,7 @@ mod release_tests {
 
         for att in best_attestations {
             let attesting_indices = get_attesting_indices_from_state(&state, att.to_ref()).unwrap();
-            let split_attestation = SplitAttestation::new(att, attesting_indices);
+            let split_attestation = SplitAttestation::new(att, attesting_indices).unwrap();
             let mut fresh_validators_rewards = AttMaxCover::new(
                 split_attestation.as_ref(),
                 &state,

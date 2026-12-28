@@ -105,10 +105,11 @@ impl<E: EthSpec> AttestationBatch<E> {
 }
 
 impl<E: EthSpec> AttestationQueue<E> {
-    pub fn queue(&self, attestation: IndexedAttestation<E>) {
-        let attester_record = AttesterRecord::from(attestation.clone());
+    pub fn queue(&self, attestation: IndexedAttestation<E>) -> Result<(), crate::Error> {
+        let attester_record = AttesterRecord::try_from(&attestation)?;
         let indexed_record = IndexedAttesterRecord::new(attestation, attester_record);
         self.queue.lock().push(indexed_record);
+        Ok(())
     }
 
     pub fn dequeue(&self) -> SimpleBatch<E> {
@@ -125,5 +126,30 @@ impl<E: EthSpec> AttestationQueue<E> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Error, test_utils::indexed_att_electra};
+    use types::IndexedAttestationIzar;
+
+    #[test]
+    fn bls_queue_rejects_izar_without_storing_it() {
+        let legacy = indexed_att_electra(vec![1], 0, 1, 0);
+        let izar = IndexedAttestation::Izar(IndexedAttestationIzar {
+            attesting_indices: ssz_types::ProgressiveVariableList::new(vec![1]).unwrap(),
+            data: legacy.data().clone(),
+            signature: ssz_types::ProgressiveVariableList::empty(),
+        });
+        let queue = AttestationQueue::default();
+        assert!(matches!(
+            queue.queue(izar),
+            Err(Error::UnsupportedIzarAttestation)
+        ));
+        assert_eq!(queue.len(), 0);
+        queue.queue(legacy).unwrap();
+        assert_eq!(queue.len(), 1);
     }
 }

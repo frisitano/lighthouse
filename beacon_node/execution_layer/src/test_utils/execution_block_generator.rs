@@ -927,6 +927,7 @@ impl<E: EthSpec> ExecutionBlockGenerator<E> {
                 ExecutionRequests::Electra(requests) => ExecutionRequestsRef::Electra(requests),
                 ExecutionRequests::Gloas(requests) => ExecutionRequestsRef::Gloas(requests),
                 ExecutionRequests::Heze(requests) => ExecutionRequestsRef::Heze(requests),
+                ExecutionRequests::Izar(requests) => ExecutionRequestsRef::Izar(requests),
             };
             calculate_execution_block_hash(
                 execution_payload.to_ref(),
@@ -1110,6 +1111,7 @@ pub fn generate_genesis_header<E: EthSpec>(spec: &ChainSpec) -> Option<Execution
             *header.transactions_root_mut() = empty_transactions_root;
             Some(header)
         }
+        ForkName::Izar => None,
         ForkName::Heze => {
             // TODO(heze): we are using a Fulu header for now, but this gets fixed up by the
             // genesis builder anyway which translates it to bid/latest_block_hash.

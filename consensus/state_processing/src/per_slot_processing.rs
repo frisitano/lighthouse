@@ -109,6 +109,25 @@ pub fn per_slot_processing<E: EthSpec>(
             upgrade_to_heze(state, spec)?;
         }
 
+        if spec.izar_fork_epoch == Some(state.current_epoch()) {
+            let parameters = crate::upgrade::izar::IzarUpgradeParameters {
+                fork_epoch: state.current_epoch(),
+                fork_version: spec.izar_fork_version,
+                max_effective_balance: crate::upgrade::izar::MAX_EFFECTIVE_BALANCE_IZAR,
+                unregistered_withdrawability_delay: spec
+                    .unregistered_validator_withdrawability_delay,
+                core_size: usize::try_from(spec.core_size)
+                    .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
+                orbit_size: usize::try_from(spec.orbit_size)
+                    .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
+            };
+            *state = BeaconState::Izar(crate::upgrade::izar::upgrade_heze_state(
+                state,
+                spec,
+                &parameters,
+            )?);
+        }
+
         // Additionally build all caches so that all valid states that are advanced always have
         // committee caches built, and we don't have to worry about initialising them at higher
         // layers.

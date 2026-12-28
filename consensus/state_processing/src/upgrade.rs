@@ -6,6 +6,10 @@ pub mod electra;
 pub mod fulu;
 pub mod gloas;
 pub mod heze;
+pub mod izar;
+pub(crate) mod izar_committees;
+pub mod izar_funding;
+pub mod izar_registry;
 
 pub use altair::upgrade_to_altair;
 pub use bellatrix::upgrade_to_bellatrix;

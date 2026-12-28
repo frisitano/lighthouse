@@ -164,9 +164,14 @@ pub fn get_pending_partial_withdrawals<E: EthSpec>(
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
-                address: validator
-                    .get_execution_withdrawal_address(spec)
-                    .ok_or(BeaconStateError::NonExecutionAddressWithdrawalCredential)?,
+                address: if state.fork_name_unchecked().izar_enabled() {
+                    state
+                        .get_izar_validator(validator_index as usize)?
+                        .withdrawal_address()
+                } else {
+                    validator.get_execution_withdrawal_address(spec)
+                }
+                .ok_or(BeaconStateError::NonExecutionAddressWithdrawalCredential)?,
                 amount: withdrawal_amount,
             });
             withdrawal_index.safe_add_assign(1)?;
@@ -277,27 +282,35 @@ pub fn get_validators_sweep_withdrawals<E: EthSpec>(
             break;
         }
 
-        let validator = state.get_validator(validator_index as usize)?;
         let balance = get_balance_after_withdrawals(state, validator_index, withdrawals)?;
-
-        if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
+        let (address, amount) = if fork_name.izar_enabled() {
+            let validator = state.get_izar_validator(validator_index as usize)?;
+            let amount = if validator.is_fully_withdrawable_validator(balance, epoch) {
+                Some(balance)
+            } else if validator.is_partially_withdrawable_validator(balance) {
+                Some(balance.safe_sub(validator.max_effective_balance)?)
+            } else {
+                None
+            };
+            (validator.withdrawal_address(), amount)
+        } else {
+            let validator = state.get_validator(validator_index as usize)?;
+            let amount =
+                if validator.is_fully_withdrawable_validator(balance, epoch, spec, fork_name) {
+                    Some(balance)
+                } else if validator.is_partially_withdrawable_validator(balance, spec, fork_name) {
+                    Some(balance.safe_sub(validator.get_max_effective_balance(spec, fork_name))?)
+                } else {
+                    None
+                };
+            (validator.get_execution_withdrawal_address(spec), amount)
+        };
+        if let Some(amount) = amount {
             withdrawals.push(Withdrawal {
                 index: *withdrawal_index,
                 validator_index,
-                address: validator
-                    .get_execution_withdrawal_address(spec)
-                    .ok_or(BlockProcessingError::WithdrawalCredentialsInvalid)?,
-                amount: balance,
-            });
-            withdrawal_index.safe_add_assign(1)?;
-        } else if validator.is_partially_withdrawable_validator(balance, spec, fork_name) {
-            withdrawals.push(Withdrawal {
-                index: *withdrawal_index,
-                validator_index,
-                address: validator
-                    .get_execution_withdrawal_address(spec)
-                    .ok_or(BlockProcessingError::WithdrawalCredentialsInvalid)?,
-                amount: balance.safe_sub(validator.get_max_effective_balance(spec, fork_name))?,
+                address: address.ok_or(BlockProcessingError::WithdrawalCredentialsInvalid)?,
+                amount,
             });
             withdrawal_index.safe_add_assign(1)?;
         }
@@ -451,7 +464,7 @@ pub fn apply_withdrawals<E: EthSpec>(
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index as usize)
+                .into_get_mut(builder_index as usize)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
             builder.balance = builder.balance.saturating_sub(withdrawal.amount);
         } else {

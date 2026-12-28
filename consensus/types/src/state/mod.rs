@@ -10,6 +10,7 @@ mod historical_summary;
 mod iter;
 mod progressive_balances_cache;
 mod pubkey_cache;
+mod registry;
 mod slashings_cache;
 
 pub use activation_queue::ActivationQueue;
@@ -18,8 +19,7 @@ pub use beacon_state::{
     Balances, BalancesGloas, BalancesMut, BalancesOwned, BalancesRef, BeaconState,
     BeaconStateAltair, BeaconStateBase, BeaconStateBellatrix, BeaconStateCapella, BeaconStateDeneb,
     BeaconStateElectra, BeaconStateError, BeaconStateFulu, BeaconStateGloas, BeaconStateHash,
-    BeaconStateHeze, BeaconStateRef, CACHED_EPOCHS, DEFAULT_PRE_ELECTRA_WS_PERIOD, Validators,
-    ValidatorsGloas, ValidatorsMut, ValidatorsOwned, ValidatorsRef,
+    BeaconStateHeze, BeaconStateIzar, BeaconStateRef, CACHED_EPOCHS, DEFAULT_PRE_ELECTRA_WS_PERIOD,
 };
 pub use committee_cache::{
     CommitteeCache, compute_committee_index_in_epoch, compute_committee_range_in_epoch,
@@ -35,3 +35,10 @@ pub use progressive_balances_cache::{
 };
 pub use pubkey_cache::PubkeyCache;
 pub use slashings_cache::SlashingsCache;
+mod beacon_state_izar;
+pub use beacon_state_izar::AttestingSetIzar;
+
+pub use registry::{
+    BuildersGloas, BuildersIzar, BuildersMut, BuildersRef, ValidatorCow, Validators,
+    ValidatorsGloas, ValidatorsIzar, ValidatorsMut, ValidatorsOwned, ValidatorsRef,
+};

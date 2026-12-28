@@ -1,10 +1,14 @@
 use crate::VerifySignatures;
-use crate::per_block_processing::compute_timestamp_at_slot;
+use crate::per_block_processing::compute_timestamp_from_genesis;
+use milhouse::ProgressiveList;
 use safe_arith::ArithError;
 use tree_hash::TreeHash;
 use types::{
-    BeaconState, BeaconStateError, BuilderIndex, ChainSpec, EthSpec, ExecutionBlockHash, Hash256,
-    SignedExecutionPayloadEnvelope, Slot,
+    BeaconBlockHeader, BeaconState, BeaconStateError, BeaconStateIzar, BuilderIndex, ChainSpec,
+    Domain, EthSpec, ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadGloas, Hash256,
+    SignedExecutionPayloadEnvelope, SignedRoot, Slot, Withdrawal,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD, execution::SignedExecutionPayloadEnvelopeIzar,
+    pq_verification::verify_xmss,
 };
 
 macro_rules! envelope_verify {
@@ -129,51 +133,178 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     slot: Slot,
     spec: &ChainSpec,
 ) -> Result<(), EnvelopeProcessingError> {
+    match (state, signed_envelope) {
+        (BeaconState::Izar(state), SignedExecutionPayloadEnvelope::Izar(envelope))
+            if spec.fork_name_at_slot::<E>(slot).izar_enabled() =>
+        {
+            envelope_verify!(
+                state.slot == slot,
+                EnvelopeProcessingError::SlotMismatch {
+                    envelope_slot: slot,
+                    parent_state_slot: state.slot,
+                }
+            );
+            return verify_izar_execution_payload_envelope(state, envelope, block_state_root, spec);
+        }
+        (BeaconState::Izar(_), _) | (_, SignedExecutionPayloadEnvelope::Izar(_)) => {
+            return Err(BeaconStateError::IncorrectStateVariant.into());
+        }
+        _ => {}
+    }
+
     if verify_signatures.is_true() && !signed_envelope.verify_signature_with_state(state, spec)? {
         return Err(EnvelopeProcessingError::BadSignature);
     }
 
     let envelope = signed_envelope.message();
-    let payload = envelope.payload();
-
-    // Verify consistency with the beacon block.
-    // Use a copy of the header with state_root filled in, matching the spec's approach.
     let mut header = state.latest_block_header().clone();
     if header.state_root == Hash256::default() {
-        // The caller must provide the post-block state root so we can compute
-        // the block header root without mutating state.
         header.state_root = block_state_root;
     }
+    verify_envelope_contents(
+        EnvelopeContents {
+            payload: envelope.payload(),
+            builder_index: envelope.builder_index(),
+            beacon_block_root: envelope.beacon_block_root(),
+            parent_beacon_block_root: envelope.parent_beacon_block_root(),
+        },
+        &header,
+        slot,
+        || {
+            Ok((
+                state.latest_execution_payload_bid()?,
+                state.payload_expected_withdrawals()?,
+                *state.latest_block_hash()?,
+            ))
+        },
+        state.genesis_time(),
+        || envelope.execution_requests().tree_hash_root(),
+        spec,
+    )
+}
+
+/// Verify an Izar envelope against the recomputed post-block state. The caller must separately
+/// verify the execution payload against the execution engine before accepting it.
+pub fn verify_izar_execution_payload_envelope<E: EthSpec>(
+    state: &BeaconStateIzar<E>,
+    signed_envelope: &SignedExecutionPayloadEnvelopeIzar<E>,
+    block_state_root: Hash256,
+    spec: &ChainSpec,
+) -> Result<(), EnvelopeProcessingError> {
+    let envelope = &signed_envelope.message;
+    let payload = &envelope.payload;
+    let slot = state.slot;
+    envelope_verify!(
+        state.latest_block_header.slot == slot && payload.slot_number == slot,
+        EnvelopeProcessingError::SlotMismatch {
+            envelope_slot: payload.slot_number,
+            parent_state_slot: slot,
+        }
+    );
+    let key = if envelope.builder_index == BUILDER_INDEX_SELF_BUILD {
+        let index = state.latest_block_header.proposer_index as usize;
+        &state
+            .validators
+            .get(index)
+            .ok_or(BeaconStateError::UnknownValidator(index))?
+            .pubkey
+    } else {
+        &state
+            .builders
+            .get(envelope.builder_index as usize)
+            .ok_or(BeaconStateError::UnknownBuilder(envelope.builder_index))?
+            .pubkey
+    };
+    let domain = spec.compute_domain(
+        Domain::BeaconBuilder,
+        state.fork.current_version,
+        state.genesis_validators_root,
+    );
+    if !verify_xmss(
+        key,
+        envelope.signing_root(domain),
+        &signed_envelope.signature,
+    ) {
+        return Err(EnvelopeProcessingError::BadSignature);
+    }
+
+    let mut header = state.latest_block_header.clone();
+    header.state_root = block_state_root;
+    verify_envelope_contents(
+        EnvelopeContents {
+            payload,
+            builder_index: envelope.builder_index,
+            beacon_block_root: envelope.beacon_block_root,
+            parent_beacon_block_root: envelope.parent_beacon_block_root,
+        },
+        &header,
+        slot,
+        || {
+            Ok((
+                &state.latest_execution_payload_bid,
+                &state.payload_expected_withdrawals,
+                state.latest_block_hash,
+            ))
+        },
+        state.genesis_time,
+        || envelope.execution_requests.tree_hash_root(),
+        spec,
+    )
+}
+
+struct EnvelopeContents<'a, E: EthSpec> {
+    payload: &'a ExecutionPayloadGloas<E>,
+    builder_index: BuilderIndex,
+    beacon_block_root: Hash256,
+    parent_beacon_block_root: Hash256,
+}
+
+type PayloadState<'a, E> = (
+    &'a ExecutionPayloadBid<E>,
+    &'a ProgressiveList<Withdrawal>,
+    ExecutionBlockHash,
+);
+
+fn verify_envelope_contents<'a, E: EthSpec>(
+    envelope: EnvelopeContents<'_, E>,
+    header: &BeaconBlockHeader,
+    slot: Slot,
+    payload_state: impl FnOnce() -> Result<PayloadState<'a, E>, BeaconStateError>,
+    genesis_time: u64,
+    execution_requests_root: impl FnOnce() -> Hash256,
+    spec: &ChainSpec,
+) -> Result<(), EnvelopeProcessingError> {
+    let payload = envelope.payload;
     let latest_block_header_root = header.tree_hash_root();
     envelope_verify!(
-        envelope.beacon_block_root() == latest_block_header_root,
+        envelope.beacon_block_root == latest_block_header_root,
         EnvelopeProcessingError::LatestBlockHeaderMismatch {
-            envelope_root: envelope.beacon_block_root(),
+            envelope_root: envelope.beacon_block_root,
             block_header_root: latest_block_header_root,
         }
     );
     envelope_verify!(
-        envelope.parent_beacon_block_root() == state.latest_block_header().parent_root,
+        envelope.parent_beacon_block_root == header.parent_root,
         EnvelopeProcessingError::ParentBeaconBlockRootMismatch {
-            envelope: envelope.parent_beacon_block_root(),
-            state: state.latest_block_header().parent_root,
+            envelope: envelope.parent_beacon_block_root,
+            state: header.parent_root,
         }
     );
     envelope_verify!(
-        envelope.slot() == slot,
+        payload.slot_number == slot,
         EnvelopeProcessingError::SlotMismatch {
-            envelope_slot: envelope.slot(),
+            envelope_slot: payload.slot_number,
             parent_state_slot: slot,
         }
     );
 
     // Verify consistency with the committed bid
-    let committed_bid = state.latest_execution_payload_bid()?;
+    let (committed_bid, expected_withdrawals, latest_block_hash) = payload_state()?;
     envelope_verify!(
-        envelope.builder_index() == committed_bid.builder_index,
+        envelope.builder_index == committed_bid.builder_index,
         EnvelopeProcessingError::BuilderIndexMismatch {
             committed_bid: committed_bid.builder_index,
-            envelope: envelope.builder_index(),
+            envelope: envelope.builder_index,
         }
     );
     envelope_verify!(
@@ -190,13 +321,10 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     // changed to match (currently we are comparing VariableList to List). This could happen
     // coincidentally when we adopt ProgressiveList.
     envelope_verify!(
-        payload.withdrawals.len() == state.payload_expected_withdrawals()?.len()
-            && payload
-                .withdrawals
-                .iter()
-                .eq(state.payload_expected_withdrawals()?.iter()),
+        payload.withdrawals.len() == expected_withdrawals.len()
+            && payload.withdrawals.iter().eq(expected_withdrawals.iter()),
         EnvelopeProcessingError::WithdrawalsRootMismatch {
-            state: state.payload_expected_withdrawals()?.tree_hash_root(),
+            state: expected_withdrawals.tree_hash_root(),
             payload: payload.withdrawals.tree_hash_root(),
         }
     );
@@ -221,15 +349,15 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
 
     // Verify consistency of the parent hash with respect to the previous execution payload
     envelope_verify!(
-        payload.parent_hash == *state.latest_block_hash()?,
+        payload.parent_hash == latest_block_hash,
         EnvelopeProcessingError::ParentHashMismatch {
-            state: *state.latest_block_hash()?,
+            state: latest_block_hash,
             envelope: payload.parent_hash,
         }
     );
 
     // Verify timestamp
-    let state_timestamp = compute_timestamp_at_slot(state, slot, spec)?;
+    let state_timestamp = compute_timestamp_from_genesis(genesis_time, slot, spec)?;
     envelope_verify!(
         payload.timestamp == state_timestamp,
         EnvelopeProcessingError::TimestampMismatch {
@@ -239,7 +367,7 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
     );
 
     // Verify execution requests root matches committed bid
-    let execution_requests_root = envelope.execution_requests().tree_hash_root();
+    let execution_requests_root = execution_requests_root();
     envelope_verify!(
         execution_requests_root == committed_bid.execution_requests_root,
         EnvelopeProcessingError::ExecutionRequestsRootMismatch {
@@ -247,8 +375,6 @@ pub fn verify_execution_payload_envelope_at_slot<E: EthSpec>(
             envelope: execution_requests_root,
         }
     );
-
-    // TODO(gloas): newPayload happens here in the spec, ensure we wire that up correctly
 
     Ok(())
 }

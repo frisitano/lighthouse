@@ -1844,6 +1844,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
     ) -> Result<Option<Attestation<T::EthSpec>>, Error> {
         match attestation {
             AttestationRef::Base(att) => self.get_aggregated_attestation_base(&att.data),
+            AttestationRef::Izar(_) => Err(Error::UnsupportedFork),
             AttestationRef::Electra(_) | AttestationRef::Gloas(_) => self
                 .get_aggregated_attestation_electra(
                     attestation.data().slot,
@@ -5087,16 +5088,24 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             );
         }
 
-        for exit in block.body().voluntary_exits() {
-            validator_monitor.register_block_voluntary_exit(&exit.message)
+        if let Ok(voluntary_exits) = block.body().voluntary_exits() {
+            for exit in voluntary_exits {
+                validator_monitor.register_block_voluntary_exit(&exit.message);
+            }
         }
 
         for slashing in block.body().attester_slashings() {
             validator_monitor.register_block_attester_slashing(slashing)
         }
 
-        for slashing in block.body().proposer_slashings() {
-            validator_monitor.register_block_proposer_slashing(slashing)
+        if let Ok(proposer_slashings) = block.body().proposer_slashings_izar() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing_izar(slashing);
+            }
+        } else if let Ok(proposer_slashings) = block.body().proposer_slashings() {
+            for slashing in proposer_slashings {
+                validator_monitor.register_block_proposer_slashing(slashing);
+            }
         }
     }
 
@@ -6168,6 +6177,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attester_slashings_electra.push(slashing);
                         continue;
                     }
+                    AttesterSlashing::Izar(_) => {
+                        warn!(block_slot = %slot, "Dropping Izar slashing in pre-Gloas block production");
+                        continue;
+                    }
                     AttesterSlashing::Gloas(slashing) => (
                         IndexedAttestation::Gloas(slashing.attestation_1),
                         IndexedAttestation::Gloas(slashing.attestation_2),
@@ -6189,7 +6202,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 match slashing {
                     AttesterSlashing::Base(slashing) => attester_slashings_base.push(slashing),
                     // Post-Electra slashings cannot be included in pre-Electra blocks.
-                    AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => warn!(
+                    AttesterSlashing::Electra(_)
+                    | AttesterSlashing::Gloas(_)
+                    | AttesterSlashing::Izar(_) => warn!(
                         block_slot = %slot,
                         "Dropping post-Electra attester slashing in pre-Electra block production"
                     ),
@@ -6203,9 +6218,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 Attestation::Base(attestation) => attestations_base.push(attestation),
                 Attestation::Electra(attestation) => attestations_electra.push(attestation),
                 // Gloas attestations cannot be included in pre-Gloas blocks.
-                Attestation::Gloas(_) => warn!(
+                Attestation::Gloas(_) | Attestation::Izar(_) => warn!(
                     block_slot = %slot,
-                    "Dropping Gloas attestation in pre-Gloas block production"
+                    "Dropping post-Electra attestation in pre-Gloas block production"
                 ),
             }
         }
@@ -6529,6 +6544,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     "Attempting to produce gloas beacon block via non gloas code path".to_owned(),
                 ));
             }
+            BeaconState::Izar(_) => {
+                return Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar requires the XMSS block production path".to_owned(),
+                ));
+            }
             BeaconState::Heze(_) => {
                 return Err(BlockProductionError::HezeNotImplemented(
                     "Attempting to produce heze beacon block via non heze code path".to_owned(),
@@ -6540,7 +6560,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             inner_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -6579,7 +6599,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         let state_root = state.update_tree_hash_cache()?;
         drop(state_root_timer);
 
-        let (mut block, _) = block.deconstruct();
+        let mut block = block.into_message();
         *block.state_root_mut() = state_root;
 
         let blob_items = match maybe_blobs_and_proofs {

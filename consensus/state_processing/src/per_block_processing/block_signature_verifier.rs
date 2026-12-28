@@ -229,12 +229,12 @@ where
     ) -> Result<()> {
         self.sets
             .sets
-            .reserve(block.message().body().proposer_slashings().len() * 2);
+            .reserve(block.message().body().proposer_slashings()?.len() * 2);
 
         block
             .message()
             .body()
-            .proposer_slashings()
+            .proposer_slashings()?
             .iter()
             .try_for_each(|proposer_slashing| {
                 let (set_1, set_2) = proposer_slashing_signature_set(
@@ -299,7 +299,9 @@ where
                 self.sets.push(indexed_attestation_signature_set(
                     self.state,
                     self.get_pubkey.clone(),
-                    attestation.signature(),
+                    attestation
+                        .signature()
+                        .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
                     indexed_attestation,
                     self.spec,
                 )?);
@@ -347,12 +349,12 @@ where
     ) -> Result<()> {
         self.sets
             .sets
-            .reserve(block.message().body().voluntary_exits().len());
+            .reserve(block.message().body().voluntary_exits()?.len());
 
         block
             .message()
             .body()
-            .voluntary_exits()
+            .voluntary_exits()?
             .iter()
             .try_for_each(|exit| {
                 let exit =

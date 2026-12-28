@@ -19,10 +19,15 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
     u: &mut arbitrary::Unstructured,
 ) -> arbitrary::Result<(SignedBeaconBlock<E, FullPayload<E>>, Vec<BlobSidecar<E>>)> {
     let inner = map_fork_name!(fork_name, BeaconBlock, <_>::arbitrary(u)?);
-    let mut block = SignedBeaconBlock::from_block(inner, bls::Signature::arbitrary(u)?);
+    let mut block = if fork_name.izar_enabled() {
+        let signature = crate::pq_verification::XmssSignature::arbitrary(u)?;
+        SignedBeaconBlock::from_block_izar(inner, signature)
+    } else {
+        SignedBeaconBlock::from_block(inner, bls::Signature::arbitrary(u)?)
+    }.map_err(|_| arbitrary::Error::IncorrectFormat)?;
     let mut blob_sidecars = vec![];
 
-    if block.fork_name_unchecked() < ForkName::Deneb {
+    if block.fork_name_unchecked() < ForkName::Deneb || fork_name.gloas_enabled() {
         return Ok((block, blob_sidecars));
     }
 
@@ -41,7 +46,7 @@ pub fn generate_rand_block_and_blobs<E: EthSpec>(
             blob: blob.clone(),
             kzg_commitment,
             kzg_proof,
-            signed_block_header: block.signed_block_header(),
+            signed_block_header: block.signed_block_header().map_err(|_| arbitrary::Error::IncorrectFormat)?,
             kzg_commitment_inclusion_proof: block
                 .message()
                 .body()

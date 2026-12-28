@@ -56,8 +56,8 @@ fn bench_against_states(
 ) {
     let slot_diff = target_state.slot() - source_state.slot();
     let config = StoreConfig::default();
-    let source = HDiffBuffer::from_state(source_state);
-    let target = HDiffBuffer::from_state(target_state);
+    let source = HDiffBuffer::from_state(source_state).expect("supports legacy validator diffs");
+    let target = HDiffBuffer::from_state(target_state).expect("supports legacy validator diffs");
     let diff = HDiff::compute(&source, &target, &config).unwrap();
     println!(
         "state slot diff {slot_diff} - diff size {id} {}",

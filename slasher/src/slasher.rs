@@ -81,7 +81,10 @@ impl<E: EthSpec> Slasher<E> {
 
     /// Accept an attestation from the network and queue it for processing.
     pub fn accept_attestation(&self, attestation: IndexedAttestation<E>) {
-        self.attestation_queue.queue(attestation);
+        // This slasher persists BLS attestations. XMSS attestations never enter the BLS queue.
+        if let Err(error) = self.attestation_queue.queue(attestation) {
+            tracing::debug!(?error, "Attestation not queued for the BLS slasher");
+        }
     }
 
     /// Accept a block from the network and queue it for processing.

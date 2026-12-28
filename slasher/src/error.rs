@@ -14,6 +14,8 @@ pub enum Error {
     DatabasePermissionsError(filesystem::Error),
     SszDecodeError(ssz::DecodeError),
     SszTypesError(ssz_types::Error),
+    UnsupportedIzarAttestation,
+    Attestation(types::AttestationError),
     BincodeError(bincode::Error),
     ArithError(safe_arith::ArithError),
     ChunkIndexOutOfBounds(usize),
@@ -142,5 +144,11 @@ impl From<bincode::Error> for Error {
 impl From<safe_arith::ArithError> for Error {
     fn from(e: safe_arith::ArithError) -> Self {
         Error::ArithError(e)
+    }
+}
+
+impl From<types::AttestationError> for Error {
+    fn from(error: types::AttestationError) -> Self {
+        Self::Attestation(error)
     }
 }

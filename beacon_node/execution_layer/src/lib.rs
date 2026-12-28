@@ -10,7 +10,8 @@ use crate::json_structures::{
 use crate::payload_cache::PayloadCache;
 use arc_swap::ArcSwapOption;
 use auth::{Auth, JwtKey, strip_prefix};
-pub use block_hash::calculate_execution_block_hash;
+pub use block_hash::{PayloadRlpError, calculate_execution_block_hash, verify_payload_rlp};
+pub mod offline_replay;
 use bls::{PublicKeyBytes, Signature};
 use builder_client::PreGloasBuilderHttpClient;
 pub use engine_api::EngineCapabilities;
@@ -293,7 +294,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> TryFrom<GetPayloadResponse<E>>
                 // Gloas payloads are handled via `BlockProposalContentsGloas`, not this path.
                 requests: match maybe_requests {
                     Some(ExecutionRequests::Electra(requests)) => Some(requests),
-                    Some(ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_)) => {
+                    Some(
+                        ExecutionRequests::Gloas(_)
+                        | ExecutionRequests::Heze(_)
+                        | ExecutionRequests::Izar(_),
+                    ) => {
                         return Err(Error::InvalidPayloadConversion);
                     }
                     None => None,

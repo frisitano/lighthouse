@@ -109,6 +109,9 @@ pub enum BlockProcessingError {
     IncorrectExpectedWithdrawalsVariant,
     MissingLastWithdrawal,
     PendingAttestationInElectra,
+    IzarAttestationSignatureLimitExceeded,
+    IzarOrbitAttestationSignatureLimitExceeded,
+    IzarAttesterSlashingSignatureLimitExceeded,
     ExecutionPayloadBidInvalid {
         reason: ExecutionPayloadBidInvalid,
     },
@@ -123,6 +126,8 @@ pub enum BlockProcessingError {
     NonEmptyParentExecutionRequests,
     /// Parent was full before Heze but PQ registration requests were provided
     PreForkParentPqRegistrationRequests,
+    /// The parent request carriage contains lists from the wrong side of the Izar fork.
+    InvalidIzarParentRequestFields,
 }
 
 impl From<BeaconStateError> for BlockProcessingError {

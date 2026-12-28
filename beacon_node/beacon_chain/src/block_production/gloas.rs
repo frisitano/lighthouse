@@ -32,9 +32,9 @@ use types::{
     BeaconStateError, BlobsList, BuilderExitRequest, BuilderIndex, Deposit, Eth1Data, EthSpec,
     ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelope,
     ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze, ExecutionRequests,
-    ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef, FullPayload, Graffiti,
-    Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing, RelativeEpoch,
-    SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
+    ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef, ForkName, FullPayload,
+    Graffiti, Hash256, IndexedAttestation, KzgProofs, PayloadAttestation, ProposerSlashing,
+    RelativeEpoch, SignedBeaconBlock, SignedBlsToExecutionChange, SignedExecutionPayloadBid,
     SignedExecutionPayloadEnvelope, SignedExecutionPayloadEnvelopeSummary,
     SignedProposerPreferences, SignedVoluntaryExit, Slot, SyncAggregate, Uint256, Withdrawal,
     Withdrawals,
@@ -201,6 +201,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // When a Heze block builds on a full parent from before the fork, the parent's Gloas
         // requests are converted to the Heze type with empty PQ registration request lists.
         let fork_name = self.spec.fork_name_at_slot::<T::EthSpec>(produce_at_slot);
+        if fork_name == ForkName::Izar {
+            return Err(BlockProductionError::InvalidBlockVariant(
+                "Izar requires the XMSS block production path".to_owned(),
+            ));
+        }
         let parent_execution_requests = if should_build_on_full {
             let summary = parent_envelope
                 .as_ref()
@@ -215,7 +220,12 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 (ExecutionRequestsRef::Heze(requests), true) => {
                     ExecutionRequests::Heze(requests.clone())
                 }
-                (ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Heze(_), _) => {
+                (
+                    ExecutionRequestsRef::Electra(_)
+                    | ExecutionRequestsRef::Heze(_)
+                    | ExecutionRequestsRef::Izar(_),
+                    _,
+                ) => {
                     return Err(BlockProductionError::InvalidBlockVariant(format!(
                         "Cannot build a {fork_name} block on parent execution requests of a \
                          different fork"
@@ -564,10 +574,17 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                         attestation_2: IndexedAttestation::Electra(a.attestation_2).to_gloas()?,
                     },
                     AttesterSlashing::Gloas(a) => a,
+                    // The block body holds Gloas slashings, which cannot carry the XMSS
+                    // signatures of an Izar slashing.
+                    AttesterSlashing::Izar(_) => {
+                        return Err(BlockProductionError::InvalidBlockVariant(
+                            "Izar attester slashing in a block from before the Izar fork"
+                                .to_owned(),
+                        ));
+                    }
                 })
             })
-            .collect::<Result<Vec<_>, ssz_types::Error>>()
-            .map_err(BlockProductionError::SszTypesError)?;
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let attestations = attestations
             .into_iter()
@@ -576,7 +593,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 // Convert Electra attestations left over from before the fork into the Gloas
                 // type. The SSZ bytes are the same, only the hash tree root differs.
                 // TODO(post-gloas): remove this conversion once mainnet has forked to Gloas.
-                Attestation::Electra(a) => Some(AttestationGloas {
+                Attestation::Electra(a) => Some(Ok(AttestationGloas {
                     aggregation_bits: ProgressiveBitList::from_bytes(
                         a.aggregation_bits.into_bytes(),
                     )
@@ -587,10 +604,15 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                     data: a.data,
                     signature: a.signature,
                     committee_bits: a.committee_bits,
-                }),
-                Attestation::Gloas(a) => Some(a),
+                })),
+                Attestation::Gloas(a) => Some(Ok(a)),
+                // The block body holds Gloas attestations, which cannot carry the XMSS
+                // signatures of an Izar attestation.
+                Attestation::Izar(_) => Some(Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar attestation in a block from before the Izar fork".to_owned(),
+                ))),
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, BlockProductionError>>()?;
 
         let slot = state.slot();
 
@@ -721,6 +743,11 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         } = partial_beacon_block;
 
         let beacon_block = match (&state, parent_execution_requests) {
+            (BeaconState::Izar(_), _) => {
+                return Err(BlockProductionError::InvalidBlockVariant(
+                    "Izar requires the XMSS block production path".to_owned(),
+                ));
+            }
             (
                 BeaconState::Base(_)
                 | BeaconState::Altair(_)
@@ -828,7 +855,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             beacon_block,
             // The block is not signed here, that is the task of a validator client.
             Signature::empty(),
-        );
+        )?;
 
         let block_size = signed_beacon_block.ssz_bytes_len();
         debug!(%block_size, "Produced block on state");
@@ -869,7 +896,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
 
         drop(state_root_timer);
 
-        let (mut block, _) = signed_beacon_block.deconstruct();
+        let mut block = signed_beacon_block.into_message();
         *block.state_root_mut() = state_root;
 
         // Construct and cache the ExecutionPayloadEnvelope if we have payload data.
@@ -879,7 +906,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let beacon_block_root = block.tree_hash_root();
             let parent_beacon_block_root = block.parent_root();
             let execution_payload_envelope = match payload_data.execution_requests {
-                ExecutionRequests::Electra(_) => {
+                ExecutionRequests::Electra(_) | ExecutionRequests::Izar(_) => {
                     return Err(BlockProductionError::InvalidBlockVariant(
                         "Cannot construct an execution payload envelope with Electra execution \
                          requests"
@@ -909,7 +936,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let signed_envelope = SignedExecutionPayloadEnvelope::from_envelope(
                 execution_payload_envelope,
                 Signature::empty(),
-            );
+            )?;
 
             // Verify the envelope against the state. This performs no state mutation.
             verify_execution_payload_envelope(
@@ -924,8 +951,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             // Cache the envelope for later retrieval by the validator for signing and publishing.
             let envelope_slot = payload_data.slot;
             let (blobs, kzg_proofs) = payload_data.blobs_and_proofs;
-            let (envelope, _) = signed_envelope.deconstruct();
-            let envelope = Arc::new(envelope);
+            let envelope = Arc::new(signed_envelope.into_message());
             let blobs = Arc::new(blobs);
             self.pending_payload_envelopes
                 .write()

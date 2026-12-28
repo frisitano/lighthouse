@@ -42,3 +42,6 @@ pub mod gloas {
     pub const PTC_TIMELINESS_INDEX: usize = 1;
     pub const NUM_BLOCK_TIMELINESS_DEADLINES: usize = 2;
 }
+
+/// Maximum validator effective balance shared by the Izar presets.
+pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;

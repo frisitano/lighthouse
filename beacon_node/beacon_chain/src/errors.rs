@@ -296,6 +296,7 @@ easy_from_to!(AttestationError, BeaconChainError);
 
 #[derive(Debug)]
 pub enum BlockProductionError {
+    AttestationError(AttestationError),
     UnableToGetBlockRootFromState,
     UnableToReadSlot,
     /// No viable payload bid was available (no local build and no eligible external bid).
@@ -346,6 +347,7 @@ pub enum BlockProductionError {
 
 easy_from_to!(BlockProcessingError, BlockProductionError);
 easy_from_to!(BeaconStateError, BlockProductionError);
+easy_from_to!(AttestationError, BlockProductionError);
 easy_from_to!(BitfieldError, BlockProductionError);
 easy_from_to!(SlotProcessingError, BlockProductionError);
 easy_from_to!(StateAdvanceError, BlockProductionError);

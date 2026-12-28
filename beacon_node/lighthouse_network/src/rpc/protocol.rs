@@ -34,6 +34,7 @@ pub static SIGNED_BEACON_BLOCK_BASE_MIN: LazyLock<usize> = LazyLock::new(|| {
         )),
         Signature::empty(),
     )
+    .expect("base block accepts a BLS signature")
     .as_ssz_bytes()
     .len()
 });
@@ -42,6 +43,7 @@ pub static SIGNED_BEACON_BLOCK_BASE_MAX: LazyLock<usize> = LazyLock::new(|| {
         BeaconBlock::Base(BeaconBlockBase::full(&MainnetEthSpec::default_spec())),
         Signature::empty(),
     )
+    .expect("base block accepts a BLS signature")
     .as_ssz_bytes()
     .len()
 });
@@ -51,6 +53,7 @@ pub static SIGNED_BEACON_BLOCK_ALTAIR_MAX: LazyLock<usize> = LazyLock::new(|| {
         BeaconBlock::Altair(BeaconBlockAltair::full(&MainnetEthSpec::default_spec())),
         Signature::empty(),
     )
+    .expect("Altair block accepts a BLS signature")
     .as_ssz_bytes()
     .len()
 });
@@ -156,7 +159,8 @@ pub fn rpc_block_limits_by_fork(current_fork: ForkName) -> RpcLimits {
         | ForkName::Electra
         | ForkName::Fulu
         | ForkName::Gloas
-        | ForkName::Heze => RpcLimits::new(
+        | ForkName::Heze
+        | ForkName::Izar => RpcLimits::new(
             *SIGNED_BEACON_BLOCK_BASE_MIN,
             *SIGNED_BEACON_BLOCK_BELLATRIX_MAX,
         ),
@@ -185,7 +189,7 @@ fn rpc_light_client_updates_by_range_limits_by_fork(current_fork: ForkName) -> R
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_UPDATES_BY_RANGE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_UPDATES_BY_RANGE_ELECTRA_MAX)
         }
     }
@@ -205,7 +209,7 @@ fn rpc_light_client_finality_update_limits_by_fork(current_fork: ForkName) -> Rp
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_FINALITY_UPDATE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_FINALITY_UPDATE_ELECTRA_MAX)
         }
     }
@@ -226,10 +230,12 @@ fn rpc_light_client_optimistic_update_limits_by_fork(current_fork: ForkName) -> 
         ForkName::Deneb => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_OPTIMISTIC_UPDATE_DENEB_MAX)
         }
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => RpcLimits::new(
-            altair_fixed_len,
-            *LIGHT_CLIENT_OPTIMISTIC_UPDATE_ELECTRA_MAX,
-        ),
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
+            RpcLimits::new(
+                altair_fixed_len,
+                *LIGHT_CLIENT_OPTIMISTIC_UPDATE_ELECTRA_MAX,
+            )
+        }
     }
 }
 
@@ -243,7 +249,7 @@ fn rpc_light_client_bootstrap_limits_by_fork(current_fork: ForkName) -> RpcLimit
         }
         ForkName::Capella => RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_CAPELLA_MAX),
         ForkName::Deneb => RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_DENEB_MAX),
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             RpcLimits::new(altair_fixed_len, *LIGHT_CLIENT_BOOTSTRAP_ELECTRA_MAX)
         }
     }

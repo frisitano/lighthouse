@@ -260,6 +260,9 @@ impl IndexedAttestationOnDisk {
         spec: &ChainSpec,
     ) -> Result<IndexedAttestation<E>, Error> {
         let fork_at_target_epoch = spec.fork_name_at_epoch(self.data.target.epoch);
+        if fork_at_target_epoch.izar_enabled() {
+            return Err(Error::UnsupportedIzarAttestation);
+        }
         if fork_at_target_epoch.gloas_enabled() {
             let attesting_indices = ProgressiveVariableList::new(self.attesting_indices)?;
             Ok(IndexedAttestation::Gloas(IndexedAttestationGloas {
@@ -500,6 +503,9 @@ impl<E: EthSpec> SlasherDB<E> {
         indexed_attestation_hash: Hash256,
         indexed_attestation: &IndexedAttestation<E>,
     ) -> Result<u64, Error> {
+        if matches!(indexed_attestation, IndexedAttestation::Izar(_)) {
+            return Err(Error::UnsupportedIzarAttestation);
+        }
         // Look-up ID by hash.
         let id_key = IndexedAttestationIdKey::new(
             indexed_attestation.data().target.epoch,

@@ -136,6 +136,7 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
             Self::Electra(att) => {
                 att.aggregation_bits.len() == other.len() && att.aggregation_bits.is_subset(other)
             }
+            Self::Izar(_) => false,
             Self::Gloas(att) => {
                 if let Ok(aggregation_bits) =
                     progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
@@ -159,6 +160,7 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
             Self::Electra(att) => {
                 att.aggregation_bits.len() == other.len() && other.is_subset(&att.aggregation_bits)
             }
+            Self::Izar(_) => false,
             Self::Gloas(att) => {
                 if let Ok(aggregation_bits) =
                     progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
@@ -178,6 +180,7 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 .extend_aggregation_bits()
                 .map_err(|_| Error::GetItemError),
             Self::Electra(att) => Ok(att.aggregation_bits.clone()),
+            Self::Izar(_) => Err(Error::GetItemError),
             Self::Gloas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
                 .map_err(|_| Error::GetItemError),
         }

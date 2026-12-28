@@ -156,7 +156,18 @@ pub fn initialize_epoch_cache<E: EthSpec>(
         .map_err(EpochCacheError::BeaconState)?;
 
     state.build_total_active_balance_cache(spec)?;
-    let total_active_balance = state.get_total_active_balance_at_epoch(current_epoch)?;
+    let total_active_balance = if state.fork_name_unchecked().izar_enabled() {
+        // Izar base rewards use all active stake, including validators outside the attesting set.
+        let mut active_stake = 0_u64;
+        for validator in state.validators().iter() {
+            if validator.is_active_at(current_epoch) {
+                active_stake.safe_add_assign(validator.effective_balance)?;
+            }
+        }
+        active_stake
+    } else {
+        state.get_total_active_balance_at_epoch(current_epoch)?
+    };
 
     // Collect effective balances and compute activation queue.
     let mut effective_balances = Vec::with_capacity(state.validators().len());

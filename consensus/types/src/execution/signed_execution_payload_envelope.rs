@@ -1,10 +1,11 @@
 use crate::{
     Address, BeaconState, BeaconStateError, BlockAccessList, ChainSpec, Domain, Epoch, EthSpec,
     ExecutionBlockHash, ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas,
-    ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef,
-    Fork, ForkName, ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals,
-    SignedRoot, Slot, Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    ExecutionPayloadEnvelopeHeze, ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef,
+    ExecutionPayloadEnvelopeRefMut, ExecutionPayloadGloas, ExecutionRequestsGloas,
+    ExecutionRequestsHeze, ExecutionRequestsIzar, ExecutionRequestsRef, Fork, ForkName,
+    ForkVersionDecode, Hash256, ProgressiveTransactions, ProgressiveWithdrawals, SignedRoot, Slot,
+    Uint256, consts::gloas::BUILDER_INDEX_SELF_BUILD, pq_verification::XmssSignature,
 };
 use bls::{PublicKey, Signature};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -17,7 +18,7 @@ use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
 
 #[superstruct(
-    variants(Gloas, Heze),
+    variants(Gloas, Heze, Izar),
     variant_attributes(
         derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, TreeHash, Educe),
         educe(PartialEq, Hash(bound(E: EthSpec))),
@@ -45,34 +46,43 @@ pub struct SignedExecutionPayloadEnvelope<E: EthSpec> {
     pub message: ExecutionPayloadEnvelopeGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "message_heze"))]
     pub message: ExecutionPayloadEnvelopeHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "message_izar"))]
+    pub message: ExecutionPayloadEnvelopeIzar<E>,
+    #[superstruct(only(Gloas, Heze))]
     pub signature: Signature,
+    #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
+    pub signature: XmssSignature,
 }
 
 impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
     /// Create a new `SignedExecutionPayloadEnvelope` from an `ExecutionPayloadEnvelope` and
     /// `Signature`.
-    pub fn from_envelope(envelope: ExecutionPayloadEnvelope<E>, signature: Signature) -> Self {
+    pub fn from_envelope(
+        envelope: ExecutionPayloadEnvelope<E>,
+        signature: Signature,
+    ) -> Result<Self, BeaconStateError> {
         match envelope {
             ExecutionPayloadEnvelope::Gloas(message) => {
-                Self::Gloas(SignedExecutionPayloadEnvelopeGloas { message, signature })
+                Ok(Self::Gloas(SignedExecutionPayloadEnvelopeGloas {
+                    message,
+                    signature,
+                }))
             }
             ExecutionPayloadEnvelope::Heze(message) => {
-                Self::Heze(SignedExecutionPayloadEnvelopeHeze { message, signature })
+                Ok(Self::Heze(SignedExecutionPayloadEnvelopeHeze {
+                    message,
+                    signature,
+                }))
             }
+            ExecutionPayloadEnvelope::Izar(_) => Err(BeaconStateError::IncorrectStateVariant),
         }
     }
 
-    /// Destructure into the `ExecutionPayloadEnvelope` and `Signature`.
-    pub fn deconstruct(self) -> (ExecutionPayloadEnvelope<E>, Signature) {
+    pub fn into_message(self) -> ExecutionPayloadEnvelope<E> {
         match self {
-            Self::Gloas(inner) => (
-                ExecutionPayloadEnvelope::Gloas(inner.message),
-                inner.signature,
-            ),
-            Self::Heze(inner) => (
-                ExecutionPayloadEnvelope::Heze(inner.message),
-                inner.signature,
-            ),
+            Self::Gloas(inner) => ExecutionPayloadEnvelope::Gloas(inner.message),
+            Self::Heze(inner) => ExecutionPayloadEnvelope::Heze(inner.message),
+            Self::Izar(inner) => ExecutionPayloadEnvelope::Izar(inner.message),
         }
     }
 
@@ -81,6 +91,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         match self {
             Self::Gloas(inner) => ExecutionPayloadEnvelopeRef::Gloas(&inner.message),
             Self::Heze(inner) => ExecutionPayloadEnvelopeRef::Heze(&inner.message),
+            Self::Izar(inner) => ExecutionPayloadEnvelopeRef::Izar(&inner.message),
         }
     }
 
@@ -89,6 +100,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
         match self {
             Self::Gloas(inner) => ExecutionPayloadEnvelopeRefMut::Gloas(&mut inner.message),
             Self::Heze(inner) => ExecutionPayloadEnvelopeRefMut::Heze(&mut inner.message),
+            Self::Izar(inner) => ExecutionPayloadEnvelopeRefMut::Izar(&mut inner.message),
         }
     }
 
@@ -154,12 +166,15 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelope<E> {
             genesis_validators_root,
         );
 
-        let message = match self {
-            Self::Gloas(inner) => inner.message.signing_root(domain),
-            Self::Heze(inner) => inner.message.signing_root(domain),
-        };
-
-        self.signature().verify(pubkey, message)
+        match self {
+            Self::Gloas(inner) => inner
+                .signature
+                .verify(pubkey, inner.message.signing_root(domain)),
+            Self::Heze(inner) => inner
+                .signature
+                .verify(pubkey, inner.message.signing_root(domain)),
+            Self::Izar(_) => false,
+        }
     }
 
     /// Verify `self.signature` using keys drawn from the beacon state.
@@ -221,6 +236,9 @@ impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelope<E> {
             ForkName::Heze => {
                 SignedExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze)
             }
+            ForkName::Izar => {
+                SignedExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar)
+            }
         }
     }
 }
@@ -254,6 +272,9 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for SignedExecutionPaylo
             }
             ForkName::Heze => {
                 Self::Heze(Deserialize::deserialize(deserializer).map_err(convert_err)?)
+            }
+            ForkName::Izar => {
+                Self::Izar(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
     }
@@ -373,7 +394,7 @@ impl<E: EthSpec> ExecutionPayloadHeaderGloas<E> {
 /// The execution payload body is stored separately and can be pruned after finalization. The
 /// summary retains enough information to reconstruct the envelope from a body returned by the EL.
 #[superstruct(
-    variants(Gloas, Heze),
+    variants(Gloas, Heze, Izar),
     variant_attributes(
         derive(Debug, Clone, PartialEq, Serialize, Deserialize, Encode, Decode),
         serde(bound = "E: EthSpec"),
@@ -387,13 +408,18 @@ pub struct SignedExecutionPayloadEnvelopeSummary<E: EthSpec> {
     pub execution_requests: ExecutionRequestsGloas<E>,
     #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    pub execution_requests: ExecutionRequestsIzar<E>,
     #[superstruct(getter(copy))]
     pub builder_index: u64,
     #[superstruct(getter(copy))]
     pub beacon_block_root: Hash256,
     #[superstruct(getter(copy))]
     pub parent_beacon_block_root: Hash256,
+    #[superstruct(only(Gloas, Heze))]
     pub signature: Signature,
+    #[superstruct(only(Izar), partial_getter(rename = "signature_izar"))]
+    pub signature: XmssSignature,
 }
 
 impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
@@ -421,6 +447,16 @@ impl<E: EthSpec> From<&SignedExecutionPayloadEnvelope<E>>
                     signature: envelope.signature.clone(),
                 })
             }
+            SignedExecutionPayloadEnvelope::Izar(envelope) => {
+                Self::Izar(SignedExecutionPayloadEnvelopeSummaryIzar {
+                    payload_header: (&envelope.message.payload).into(),
+                    execution_requests: envelope.message.execution_requests.clone(),
+                    builder_index: envelope.message.builder_index,
+                    beacon_block_root: envelope.message.beacon_block_root,
+                    parent_beacon_block_root: envelope.message.parent_beacon_block_root,
+                    signature: envelope.signature.clone(),
+                })
+            }
         }
     }
 }
@@ -438,6 +474,7 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
         }
     }
 
@@ -465,6 +502,22 @@ impl<E: EthSpec> SignedExecutionPayloadEnvelopeSummary<E> {
             Self::Heze(summary) => {
                 SignedExecutionPayloadEnvelope::Heze(SignedExecutionPayloadEnvelopeHeze {
                     message: ExecutionPayloadEnvelopeHeze {
+                        payload: summary.payload_header.into_payload(
+                            payload_body.transactions,
+                            payload_body.withdrawals,
+                            payload_body.block_access_list,
+                        ),
+                        execution_requests: summary.execution_requests,
+                        builder_index: summary.builder_index,
+                        beacon_block_root: summary.beacon_block_root,
+                        parent_beacon_block_root: summary.parent_beacon_block_root,
+                    },
+                    signature: summary.signature,
+                })
+            }
+            Self::Izar(summary) => {
+                SignedExecutionPayloadEnvelope::Izar(SignedExecutionPayloadEnvelopeIzar {
+                    message: ExecutionPayloadEnvelopeIzar {
                         payload: summary.payload_header.into_payload(
                             payload_body.transactions,
                             payload_body.withdrawals,
@@ -512,6 +565,9 @@ impl<E: EthSpec> ForkVersionDecode for SignedExecutionPayloadEnvelopeSummary<E> 
             }
             ForkName::Heze => {
                 SignedExecutionPayloadEnvelopeSummaryHeze::from_ssz_bytes(bytes).map(Self::Heze)
+            }
+            ForkName::Izar => {
+                SignedExecutionPayloadEnvelopeSummaryIzar::from_ssz_bytes(bytes).map(Self::Izar)
             }
         }
     }

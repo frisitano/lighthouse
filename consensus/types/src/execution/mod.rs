@@ -10,6 +10,7 @@ mod execution_payload_envelope;
 mod execution_payload_header;
 mod execution_proof;
 mod execution_requests;
+pub mod izar_execution_requests;
 mod payload;
 mod signed_bls_to_execution_change;
 mod signed_execution_payload_bid;
@@ -27,7 +28,7 @@ pub use execution_payload::{
 pub use execution_payload_bid::{EXECUTION_PAYLOAD_BID_ACTIVE_FIELDS, ExecutionPayloadBid};
 pub use execution_payload_envelope::{
     ExecutionPayloadEnvelope, ExecutionPayloadEnvelopeGloas, ExecutionPayloadEnvelopeHeze,
-    ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
+    ExecutionPayloadEnvelopeIzar, ExecutionPayloadEnvelopeRef, ExecutionPayloadEnvelopeRefMut,
 };
 pub use execution_payload_header::{
     ExecutionPayloadHeader, ExecutionPayloadHeaderBellatrix, ExecutionPayloadHeaderCapella,
@@ -41,7 +42,11 @@ pub use execution_proof::{
 pub use execution_requests::{
     BuilderDepositRequests, BuilderExitRequests, ConsolidationRequests, DepositRequests,
     ExecutionRequests, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
-    ExecutionRequestsRef, RequestType, WithdrawalRequests,
+    ExecutionRequestsIzar, ExecutionRequestsRef, RequestType, WithdrawalRequests,
+    execution_requests_hash,
+};
+pub use izar_execution_requests::{
+    ParentExecutionRequests, SetSweepThresholdRequest, VoluntaryExitRequest,
 };
 pub use payload::{
     AbstractExecPayload, BlindedPayload, BlindedPayloadBellatrix, BlindedPayloadCapella,
@@ -55,5 +60,5 @@ pub use signed_execution_payload_bid::SignedExecutionPayloadBid;
 pub use signed_execution_payload_envelope::{
     ExecutionPayloadBody, ExecutionPayloadHeaderGloas, SignedExecutionPayloadEnvelope,
     SignedExecutionPayloadEnvelopeGloas, SignedExecutionPayloadEnvelopeHeze,
-    SignedExecutionPayloadEnvelopeSummary,
+    SignedExecutionPayloadEnvelopeIzar, SignedExecutionPayloadEnvelopeSummary,
 };

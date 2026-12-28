@@ -165,6 +165,8 @@ pub trait EthSpec: 'static + Default + Sync + Send + Clone + Debug + PartialEq +
      * New in Gloas
      */
     type PTCSize: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type PtcSizeIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
+    type MaxAttesterSlashingsIzar: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type PtcWindowLength: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type MaxPayloadAttestations: Unsigned + Clone + Sync + Send + Debug + PartialEq;
     type BuilderPendingPaymentsLimit: Unsigned + Clone + Sync + Send + Debug + PartialEq;
@@ -545,6 +547,8 @@ macro_rules! preset_types {
         type MaxWithdrawalRequestsPerPayload = U<{ $spec::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD }>;
         type MaxPendingDepositsPerEpoch = U<{ $spec::MAX_PENDING_DEPOSITS_PER_EPOCH }>;
         type PTCSize = U<{ $spec::PTC_SIZE }>;
+        type PtcSizeIzar = U<{ $spec::PTC_SIZE_IZAR }>;
+        type MaxAttesterSlashingsIzar = U<{ $spec::MAX_ATTESTER_SLASHINGS_IZAR }>;
         type PtcWindowLength = U<{ $spec::PTC_WINDOW_LENGTH }>;
         type MaxPayloadAttestations = U<{ $spec::MAX_PAYLOAD_ATTESTATIONS }>;
         type MaxBuildersPerWithdrawalsSweep = U<{ $spec::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP }>;

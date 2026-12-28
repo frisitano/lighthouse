@@ -25,6 +25,7 @@ pub mod fork;
 pub mod kzg_ext;
 pub mod light_client;
 pub mod pq_registration;
+pub mod pq_verification;
 pub mod slashing;
 pub mod state;
 pub mod sync_committee;

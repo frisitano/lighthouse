@@ -174,7 +174,9 @@ where
     };
 
     Ok(SignatureSet::single_pubkey(
-        signed_block.signature(),
+        signed_block
+            .signature()
+            .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -237,7 +239,7 @@ where
         .signing_root(domain);
 
     Ok(SignatureSet::single_pubkey(
-        block.body().randao_reveal(),
+        block.body().randao_reveal()?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -492,14 +494,20 @@ where
         indexed_attestation_signature_set(
             state,
             get_pubkey.clone(),
-            attester_slashing.attestation_1().signature(),
+            attester_slashing
+                .attestation_1()
+                .signature()
+                .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
             attester_slashing.attestation_1(),
             spec,
         )?,
         indexed_attestation_signature_set(
             state,
             get_pubkey,
-            attester_slashing.attestation_2().signature(),
+            attester_slashing
+                .attestation_2()
+                .signature()
+                .map_err(|_| BeaconStateError::IncorrectStateVariant)?,
             attester_slashing.attestation_2(),
             spec,
         )?,

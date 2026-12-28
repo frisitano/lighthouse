@@ -1,3 +1,7 @@
+use super::izar_execution_requests::{
+    DepositRequests as IzarDepositRequests, SetSweepThresholdRequest, TopUpRequests,
+    VoluntaryExitRequest,
+};
 use alloy_primitives::Bytes;
 use context_deserialize::{ContextDeserialize, context_deserialize};
 use educe::Educe;
@@ -8,6 +12,7 @@ use ssz_derive::{Decode, Encode};
 use ssz_types::{ProgressiveVariableList, VariableList};
 use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
+use typenum::U16;
 
 use crate::{
     builder::{BuilderDepositRequest, BuilderExitRequest},
@@ -38,7 +43,7 @@ pub type BuilderExitRequests<E> =
 /// unbounded. The builder request lists are new in Gloas (EIP-8282). The PQ registration request
 /// lists are new in Heze (EIP-8483).
 #[superstruct(
-    variants(Electra, Gloas, Heze),
+    variants(Electra, Gloas, Heze, Izar),
     variant_attributes(
         derive(
             Default,
@@ -68,7 +73,8 @@ pub type BuilderExitRequests<E> =
         Heze(tree_hash(
             struct_behaviour = "progressive_container",
             active_fields(1, 1, 1, 1, 1, 1, 1)
-        ))
+        )),
+        Izar(tree_hash(struct_behaviour = "progressive_container", active_fields(0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1)), serde(deny_unknown_fields))
     ),
     ref_attributes(
         derive(Debug, PartialEq, TreeHash),
@@ -100,18 +106,21 @@ pub struct ExecutionRequests<E: EthSpec> {
     pub deposits: ProgressiveVariableList<DepositRequest>,
     #[superstruct(only(Electra), partial_getter(rename = "withdrawals_electra"))]
     pub withdrawals: WithdrawalRequests<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "withdrawals_gloas"))]
+    #[superstruct(only(Gloas, Heze, Izar), partial_getter(rename = "withdrawals_gloas"))]
     pub withdrawals: ProgressiveVariableList<WithdrawalRequest, E::MaxWithdrawalRequestsPerPayload>,
     #[superstruct(only(Electra), partial_getter(rename = "consolidations_electra"))]
     pub consolidations: ConsolidationRequests<E>,
-    #[superstruct(only(Gloas, Heze), partial_getter(rename = "consolidations_gloas"))]
+    #[superstruct(
+        only(Gloas, Heze, Izar),
+        partial_getter(rename = "consolidations_gloas")
+    )]
     pub consolidations:
         ProgressiveVariableList<ConsolidationRequest, E::MaxConsolidationRequestsPerPayload>,
     // [New in Gloas:EIP8282] The builder request lists are not present on the Electra variant.
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     pub builder_deposits:
         ProgressiveVariableList<BuilderDepositRequest, E::MaxBuilderDepositRequestsPerPayload>,
-    #[superstruct(only(Gloas, Heze))]
+    #[superstruct(only(Gloas, Heze, Izar))]
     pub builder_exits:
         ProgressiveVariableList<BuilderExitRequest, E::MaxBuilderExitRequestsPerPayload>,
     // [New in Heze:EIP8483]
@@ -126,6 +135,14 @@ pub struct ExecutionRequests<E: EthSpec> {
         BuilderPqRegistrationRequest,
         E::MaxBuilderPqRegistrationRequestsPerPayload,
     >,
+    #[superstruct(only(Izar))]
+    pub voluntary_exits: ProgressiveVariableList<VoluntaryExitRequest, U16>,
+    #[superstruct(only(Izar))]
+    pub sweep_thresholds: ProgressiveVariableList<SetSweepThresholdRequest, U16>,
+    #[superstruct(only(Izar))]
+    pub credential_deposits: IzarDepositRequests,
+    #[superstruct(only(Izar))]
+    pub credential_top_ups: TopUpRequests,
 }
 
 impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E> {
@@ -133,7 +150,11 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionRequests<E>
     where
         D: Deserializer<'de>,
     {
-        if context.heze_enabled() {
+        if context.izar_enabled() {
+            ExecutionRequestsIzar::<E>::deserialize(deserializer)
+                .map_err(serde::de::Error::custom)
+                .map(ExecutionRequests::Izar)
+        } else if context.heze_enabled() {
             ExecutionRequestsHeze::<E>::deserialize(deserializer)
                 .map_err(serde::de::Error::custom)
                 .map(ExecutionRequests::Heze)
@@ -165,12 +186,15 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionRequests<E> {
             }
             ForkName::Gloas => ExecutionRequestsGloas::from_ssz_bytes(bytes).map(Self::Gloas),
             ForkName::Heze => ExecutionRequestsHeze::from_ssz_bytes(bytes).map(Self::Heze),
+            ForkName::Izar => ExecutionRequestsIzar::from_ssz_bytes(bytes).map(Self::Izar),
         }
     }
 }
 
 /// Build the EIP-7685 requests list from each request kind's `(request_type, is_empty, ssz_bytes)`.
-fn build_execution_requests_list(encoded: Vec<(RequestType, bool, Vec<u8>)>) -> Vec<Bytes> {
+pub(super) fn build_execution_requests_list(
+    encoded: Vec<(RequestType, bool, Vec<u8>)>,
+) -> Vec<Bytes> {
     encoded
         .into_iter()
         .filter(|(_, is_empty, _)| !is_empty)
@@ -182,7 +206,7 @@ fn build_execution_requests_list(encoded: Vec<(RequestType, bool, Vec<u8>)>) -> 
 
 /// Generate the execution layer `requests_hash` based on EIP-7685:
 /// `sha256(sha256(requests_0) ++ sha256(requests_1) ++ ...)`.
-fn execution_requests_hash(requests_list: &[Bytes]) -> Hash256 {
+pub fn execution_requests_hash(requests_list: &[Bytes]) -> Hash256 {
     let mut hasher = DynamicContext::new();
     for request in requests_list {
         let mut request_hasher = DynamicContext::new();
@@ -200,6 +224,7 @@ impl<E: EthSpec> ExecutionRequests<E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Heze(r) => r.get_execution_requests_list(),
+            Self::Izar(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -217,6 +242,7 @@ impl<'a, E: EthSpec> ExecutionRequestsRef<'a, E> {
             Self::Electra(r) => r.get_execution_requests_list(),
             Self::Gloas(r) => r.get_execution_requests_list(),
             Self::Heze(r) => r.get_execution_requests_list(),
+            Self::Izar(r) => r.get_execution_requests_list(),
         }
     }
 
@@ -371,6 +397,10 @@ pub enum RequestType {
     BuilderExit,
     ValidatorPqRegistration,
     BuilderPqRegistration,
+    VoluntaryExit,
+    SweepThreshold,
+    CredentialDeposit,
+    CredentialTopUp,
 }
 
 impl RequestType {
@@ -383,6 +413,11 @@ impl RequestType {
             4 => Some(Self::BuilderExit),
             5 => Some(Self::ValidatorPqRegistration),
             6 => Some(Self::BuilderPqRegistration),
+            7 => Some(Self::VoluntaryExit),
+            8 => Some(Self::SweepThreshold),
+            // Private fixture mapping.
+            9 => Some(Self::CredentialDeposit),
+            10 => Some(Self::CredentialTopUp),
             _ => None,
         }
     }
@@ -395,6 +430,10 @@ impl RequestType {
             Self::BuilderExit => 4,
             Self::ValidatorPqRegistration => 5,
             Self::BuilderPqRegistration => 6,
+            Self::VoluntaryExit => 7,
+            Self::SweepThreshold => 8,
+            Self::CredentialDeposit => 9,
+            Self::CredentialTopUp => 10,
         }
     }
 }

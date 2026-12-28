@@ -83,7 +83,7 @@ fn reconstruct_default_header_block<E: EthSpec>(
         ForkName::Fulu => ExecutionPayloadFulu::default().into(),
         ForkName::Gloas => ExecutionPayloadGloas::default().into(),
         ForkName::Heze => ExecutionPayloadHeze::default().into(),
-        ForkName::Base | ForkName::Altair => {
+        ForkName::Base | ForkName::Altair | ForkName::Izar => {
             return Err(Error::PayloadReconstruction(format!(
                 "Block with fork variant {} has execution payload",
                 fork

@@ -1419,7 +1419,7 @@ pub fn verify_attestation_signature<T: BeaconChainTypes>(
 
     let signature_set = indexed_attestation_signature_set_from_pubkeys(
         |validator_index| pubkeys.get(validator_index),
-        indexed_attestation.signature(),
+        indexed_attestation.signature().map_err(|_| Error::InvalidSignature)?,
         indexed_attestation,
         &fork,
         chain.genesis_validators_root,
@@ -1536,7 +1536,7 @@ pub fn verify_signed_aggregate_signatures<T: BeaconChainTypes>(
         .map_err(BeaconChainError::SignatureSetError)?,
         indexed_attestation_signature_set_from_pubkeys(
             |validator_index| pubkeys.get(validator_index),
-            indexed_attestation.signature(),
+            indexed_attestation.signature().map_err(|_| Error::InvalidSignature)?,
             indexed_attestation,
             &fork,
             chain.genesis_validators_root,
@@ -1649,6 +1649,9 @@ pub fn obtain_indexed_attestation_and_committees_per_slot<T: BeaconChainTypes>(
                         }
                     })
             }
+            // This path feeds the BLS gossip verifier. Izar block import indexes XMSS attestations
+            // through the normal state processing consensus context.
+            AttestationRef::Izar(_) => Err(Error::InvalidSignature),
             AttestationRef::Gloas(att) => {
                 attesting_indices_gloas::get_indexed_attestation(&committees, att)
                     .map(|attestation| (attestation, committees_per_slot))

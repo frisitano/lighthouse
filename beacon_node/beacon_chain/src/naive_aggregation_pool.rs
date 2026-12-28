@@ -84,6 +84,7 @@ impl AttestationKey {
                     slot,
                 })
             }
+            AttestationRef::Izar(_) => Err(Error::UnsupportedIzarAttestation),
             AttestationRef::Gloas(att) => {
                 let committee_index = att
                     .committee_bits
@@ -162,6 +163,8 @@ pub enum InsertOutcome {
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    /// The historical aggregation pool handles only BLS attestations.
+    UnsupportedIzarAttestation,
     /// The given `data.slot` was too low to be stored. No changes were made.
     SlotTooLow {
         slot: Slot,

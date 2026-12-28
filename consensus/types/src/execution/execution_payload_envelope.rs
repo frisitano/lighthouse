@@ -1,5 +1,6 @@
 use crate::execution::{
-    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsRef,
+    ExecutionPayloadGloas, ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsIzar,
+    ExecutionRequestsRef,
 };
 use crate::{EthSpec, ForkName, ForkVersionDecode, Hash256, SignedRoot, Slot};
 use context_deserialize::{ContextDeserialize, context_deserialize};
@@ -12,7 +13,7 @@ use superstruct::superstruct;
 use tree_hash_derive::TreeHash;
 
 #[superstruct(
-    variants(Gloas, Heze),
+    variants(Gloas, Heze, Izar),
     variant_attributes(
         derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, TreeHash, Educe),
         educe(PartialEq, Hash(bound(E: EthSpec))),
@@ -47,6 +48,8 @@ pub struct ExecutionPayloadEnvelope<E: EthSpec> {
     // [Modified in Heze:EIP8483]
     #[superstruct(only(Heze), partial_getter(rename = "execution_requests_heze"))]
     pub execution_requests: ExecutionRequestsHeze<E>,
+    #[superstruct(only(Izar), partial_getter(rename = "execution_requests_izar"))]
+    pub execution_requests: ExecutionRequestsIzar<E>,
     #[serde(with = "serde_utils::quoted_u64")]
     #[superstruct(getter(copy))]
     pub builder_index: u64,
@@ -83,6 +86,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             Self::Gloas(inner) => ExecutionRequestsRef::Gloas(&inner.execution_requests),
             Self::Heze(inner) => ExecutionRequestsRef::Heze(&inner.execution_requests),
+            Self::Izar(inner) => ExecutionRequestsRef::Izar(&inner.execution_requests),
         }
     }
 
@@ -93,6 +97,7 @@ impl<'a, E: EthSpec> ExecutionPayloadEnvelopeRef<'a, E> {
         match self {
             ExecutionPayloadEnvelopeRef::Gloas(_) => ForkName::Gloas,
             ExecutionPayloadEnvelopeRef::Heze(_) => ForkName::Heze,
+            ExecutionPayloadEnvelopeRef::Izar(_) => ForkName::Izar,
         }
     }
 }
@@ -167,6 +172,7 @@ impl<E: EthSpec> ExecutionPayloadEnvelopeHeze<E> {
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelope<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeGloas<E> {}
 impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeHeze<E> {}
+impl<E: EthSpec> SignedRoot for ExecutionPayloadEnvelopeIzar<E> {}
 
 impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
     fn from_ssz_bytes_by_fork(bytes: &[u8], fork_name: ForkName) -> Result<Self, ssz::DecodeError> {
@@ -184,6 +190,7 @@ impl<E: EthSpec> ForkVersionDecode for ExecutionPayloadEnvelope<E> {
                 ExecutionPayloadEnvelopeGloas::from_ssz_bytes(bytes).map(Self::Gloas)
             }
             ForkName::Heze => ExecutionPayloadEnvelopeHeze::from_ssz_bytes(bytes).map(Self::Heze),
+            ForkName::Izar => ExecutionPayloadEnvelopeIzar::from_ssz_bytes(bytes).map(Self::Izar),
         }
     }
 }
@@ -217,6 +224,9 @@ impl<'de, E: EthSpec> ContextDeserialize<'de, ForkName> for ExecutionPayloadEnve
             }
             ForkName::Heze => {
                 Self::Heze(Deserialize::deserialize(deserializer).map_err(convert_err)?)
+            }
+            ForkName::Izar => {
+                Self::Izar(Deserialize::deserialize(deserializer).map_err(convert_err)?)
             }
         })
     }

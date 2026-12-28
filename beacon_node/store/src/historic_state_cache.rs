@@ -39,7 +39,7 @@ impl<E: EthSpec> HistoricStateCache<E> {
             );
             Some(buffer_ref.clone())
         } else if let Some(state) = self.states.get(&slot) {
-            let buffer = HDiffBuffer::from_state(state.clone());
+            let buffer = HDiffBuffer::from_state(state.clone()).ok()?;
             let _timer = metrics::start_timer_vec(
                 &metrics::BEACON_HDIFF_BUFFER_CLONE_TIME,
                 metrics::COLD_METRIC,

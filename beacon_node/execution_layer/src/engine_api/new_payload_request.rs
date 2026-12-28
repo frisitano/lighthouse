@@ -10,7 +10,8 @@ use types::{
 use types::{
     ExecutionPayloadBellatrix, ExecutionPayloadCapella, ExecutionPayloadDeneb,
     ExecutionPayloadElectra, ExecutionPayloadFulu, ExecutionPayloadGloas, ExecutionPayloadHeze,
-    ExecutionRequestsElectra, ExecutionRequestsRef,
+    ExecutionRequestsElectra, ExecutionRequestsRef, SignedBeaconBlockIzar,
+    SignedExecutionPayloadEnvelopeIzar,
 };
 
 #[superstruct(
@@ -60,6 +61,31 @@ pub struct NewPayloadRequest<'block, E: EthSpec> {
 }
 
 impl<'block, E: EthSpec> NewPayloadRequest<'block, E> {
+    /// Construct the existing Engine payload request for an authenticated Izar block and envelope.
+    /// Izar retains the Gloas execution payload shape and carries fork-specific typed requests.
+    /// The Izar caller uses this for local payload verification. Engine RPC activation is separate.
+    pub fn from_izar_envelope(
+        envelope: &'block SignedExecutionPayloadEnvelopeIzar<E>,
+        block: &'block SignedBeaconBlockIzar<E>,
+    ) -> Self {
+        let message = &envelope.message;
+        let versioned_hashes = block
+            .message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .blob_kzg_commitments
+            .iter()
+            .map(kzg_commitment_to_versioned_hash)
+            .collect();
+        Self::Gloas(NewPayloadRequestGloas {
+            execution_payload: &message.payload,
+            versioned_hashes,
+            parent_beacon_block_root: message.parent_beacon_block_root,
+            execution_requests: ExecutionRequestsRef::Izar(&message.execution_requests),
+        })
+    }
+
     pub fn parent_hash(&self) -> ExecutionBlockHash {
         self.execution_payload_ref().parent_hash()
     }
@@ -211,7 +237,9 @@ impl<'a, E: EthSpec> TryFrom<BeaconBlockRef<'a, E>> for NewPayloadRequest<'a, E>
                 execution_requests: &block_ref.body.execution_requests,
             })),
             BeaconBlockRef::Gloas(_) => Err(Self::Error::IncorrectStateVariant),
-            BeaconBlockRef::Heze(_) => Err(Self::Error::IncorrectStateVariant),
+            BeaconBlockRef::Heze(_) | BeaconBlockRef::Izar(_) => {
+                Err(Self::Error::IncorrectStateVariant)
+            }
         }
     }
 }

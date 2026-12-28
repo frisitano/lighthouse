@@ -24,6 +24,60 @@ pub fn verify_proposer_slashing<E: EthSpec>(
     let header_1 = &proposer_slashing.signed_header_1.message;
     let header_2 = &proposer_slashing.signed_header_2.message;
 
+    verify_slashable_headers(header_1, header_2, state)?;
+
+    if verify_signatures.is_true() {
+        let (signature_set_1, signature_set_2) = proposer_slashing_signature_set(
+            state,
+            |i| get_pubkey_from_state(state, i),
+            proposer_slashing,
+            spec,
+        )?;
+        verify!(signature_set_1.verify(), Invalid::BadProposal1Signature);
+        verify!(signature_set_2.verify(), Invalid::BadProposal2Signature);
+    }
+
+    Ok(())
+}
+
+/// Verify both Izar headers with the registry XMSS key and their proposal domain.
+pub(super) fn verify_izar_proposer_slashing<E: EthSpec>(
+    slashing: &ProposerSlashingIzar,
+    state: &BeaconState<E>,
+    spec: &ChainSpec,
+) -> Result<()> {
+    let first = &slashing.signed_header_1;
+    let second = &slashing.signed_header_2;
+    verify_slashable_headers(&first.message, &second.message, state)?;
+    let pubkey = &state
+        .get_izar_validator(first.message.proposer_index as usize)?
+        .pubkey;
+    let domain = spec.get_domain(
+        first.message.slot.epoch(E::slots_per_epoch()),
+        Domain::BeaconProposer,
+        &state.fork(),
+        state.genesis_validators_root(),
+    );
+    verify!(
+        pq_verification::verify_xmss(pubkey, first.message.signing_root(domain), &first.signature),
+        Invalid::BadProposal1Signature
+    );
+    verify!(
+        pq_verification::verify_xmss(
+            pubkey,
+            second.message.signing_root(domain),
+            &second.signature
+        ),
+        Invalid::BadProposal2Signature
+    );
+    Ok(())
+}
+
+fn verify_slashable_headers<E: EthSpec>(
+    header_1: &BeaconBlockHeader,
+    header_2: &BeaconBlockHeader,
+    state: &BeaconState<E>,
+) -> Result<()> {
     // Verify slots match
     verify!(
         header_1.slot == header_2.slot,
@@ -49,17 +103,6 @@ pub fn verify_proposer_slashing<E: EthSpec>(
         proposer.is_slashable_at(state.current_epoch()),
         Invalid::ProposerNotSlashable(header_1.proposer_index)
     );
-
-    if verify_signatures.is_true() {
-        let (signature_set_1, signature_set_2) = proposer_slashing_signature_set(
-            state,
-            |i| get_pubkey_from_state(state, i),
-            proposer_slashing,
-            spec,
-        )?;
-        verify!(signature_set_1.verify(), Invalid::BadProposal1Signature);
-        verify!(signature_set_2.verify(), Invalid::BadProposal2Signature);
-    }
 
     Ok(())
 }

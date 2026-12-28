@@ -475,6 +475,9 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
         block: BeaconBlock<E, Payload>,
         current_slot: Slot,
     ) -> Result<SignedBeaconBlock<E, Payload>, Error> {
+        if block.fork_name_unchecked().izar_enabled() {
+            return Err(Error::Middleware("the BLS signer cannot sign an Izar block".into()));
+        }
         // Make sure the block slot is not higher than the current slot to avoid potential attacks.
         if block.slot() > current_slot {
             warn!(
@@ -523,7 +526,8 @@ impl<T: SlotClock + 'static, E: EthSpec> LighthouseValidatorStore<T, E> {
                         &self.task_executor,
                     )
                     .await?;
-                Ok(SignedBeaconBlock::from_block(block, signature))
+                SignedBeaconBlock::from_block(block, signature)
+                    .map_err(|error| Error::Middleware(format!("cannot construct signed block: {error:?}")))
             }
             Ok(Safe::SameData) => {
                 warn!("Skipping signing of previously signed block");

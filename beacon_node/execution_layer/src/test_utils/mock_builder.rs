@@ -471,7 +471,7 @@ impl<E: EthSpec> MockBuilder<E> {
                 // TODO(EIP7732) Check if this is how we want to do error handling for gloas
                 return Err("invalid fork".to_string());
             }
-            SignedBlindedBeaconBlock::Heze(_) => {
+            SignedBlindedBeaconBlock::Heze(_) | SignedBlindedBeaconBlock::Izar(_) => {
                 // TODO(heze) Check if this is how we want to do error handling for heze
                 return Err("invalid fork".to_string());
             }
@@ -588,7 +588,7 @@ impl<E: EthSpec> MockBuilder<E> {
                         // TODO(EIP7732) Check if this is how we want to do error handling for gloas
                         return Err("invalid fork".to_string());
                     }
-                    ForkName::Heze => {
+                    ForkName::Heze | ForkName::Izar => {
                         // TODO(heze) Check if this is how we want to do error handling for heze
                         return Err("invalid fork".to_string());
                     }
@@ -928,7 +928,7 @@ impl<E: EthSpec> MockBuilder<E> {
                 Some(slot.as_u64()),
                 None, // TODO(gloas): pass target_gas_limit
             ),
-            ForkName::Base | ForkName::Altair => {
+            ForkName::Base | ForkName::Altair | ForkName::Izar => {
                 return Err("invalid fork".to_string());
             }
         };

@@ -27,17 +27,24 @@ pub fn process_epoch<E: EthSpec>(
     spec: &ChainSpec,
 ) -> Result<EpochProcessingSummary<E>, Error> {
     // Ensure the required caches are built.
-    state.build_committee_cache(RelativeEpoch::Previous, spec)?;
+    let izar = state.fork_name_unchecked().izar_enabled();
+    if !izar {
+        state.build_committee_cache(RelativeEpoch::Previous, spec)?;
+    }
     state.build_committee_cache(RelativeEpoch::Current, spec)?;
     state.build_committee_cache(RelativeEpoch::Next, spec)?;
     state.build_total_active_balance_cache(spec)?;
     initialize_epoch_cache(state, spec)?;
     initialize_progressive_balances_cache::<E>(state, spec)?;
 
-    let sync_committee = state.current_sync_committee()?.clone();
+    let sync_committee = if izar {
+        None
+    } else {
+        Some(state.current_sync_committee()?.clone())
+    };
 
     // Justification and finalization.
-    let justification_and_finalization_state = process_justification_and_finalization(state)?;
+    let justification_and_finalization_state = process_justification_and_finalization(state, spec)?;
     justification_and_finalization_state.apply_changes_to_state(state);
 
     // In a single pass:
@@ -77,7 +84,11 @@ pub fn process_epoch<E: EthSpec>(
     // Rotate current/previous epoch participation
     process_participation_flag_updates(state)?;
 
-    process_sync_committee_updates(state, spec)?;
+    if izar {
+        crate::upgrade::izar_committees::advance(state, spec)?;
+    } else {
+        process_sync_committee_updates(state, spec)?;
+    }
 
     // Rotate the epoch caches to suit the epoch transition.
     state.advance_caches()?;
@@ -88,7 +99,11 @@ pub fn process_epoch<E: EthSpec>(
         state.set_committee_cache(RelativeEpoch::Next, cache)?;
     }
 
-    update_progressive_balances_on_epoch_transition(state, spec)?;
+    if izar {
+        *state.progressive_balances_cache_mut() = Default::default();
+    } else {
+        update_progressive_balances_on_epoch_transition(state, spec)?;
+    }
 
     Ok(EpochProcessingSummary::Altair {
         progressive_balances: current_epoch_progressive_balances,

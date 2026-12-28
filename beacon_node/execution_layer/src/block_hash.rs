@@ -2,12 +2,12 @@ use crate::{
     json_structures::{EncodableJsonWithdrawal, JsonWithdrawal},
     keccak::{KeccakHasher, keccak256},
 };
-use alloy_rlp::Encodable;
+use alloy_rlp::{Encodable, Header, PayloadView};
 use keccak_hash::KECCAK_EMPTY_LIST_RLP;
 use triehash::ordered_trie_root;
 use types::{
     EncodableExecutionBlockHeader, EthSpec, ExecutionBlockHash, ExecutionBlockHeader,
-    ExecutionPayloadRef, ExecutionRequestsRef, Hash256,
+    ExecutionPayloadRef, ExecutionRequestsRef, Hash256, VersionedHash,
 };
 
 /// Calculate the block hash of an execution block.
@@ -19,6 +19,22 @@ pub fn calculate_execution_block_hash<E: EthSpec>(
     parent_beacon_block_root: Option<Hash256>,
     execution_requests: Option<ExecutionRequestsRef<E>>,
 ) -> (ExecutionBlockHash, Hash256) {
+    let (header, transactions_root) = execution_header(
+        payload,
+        parent_beacon_block_root,
+        execution_requests.map(|requests| requests.requests_hash()),
+    );
+    (
+        ExecutionBlockHash::from_root(keccak256(&rlp_encode_block_header(&header))),
+        transactions_root,
+    )
+}
+
+fn execution_header<E: EthSpec>(
+    payload: ExecutionPayloadRef<E>,
+    parent_beacon_block_root: Option<Hash256>,
+    requests_hash: Option<Hash256>,
+) -> (ExecutionBlockHeader, Hash256) {
     // Calculate the transactions root.
     // We're currently using a deprecated Parity library for this. We should move to a
     // better alternative when one appears, possibly following Reth.
@@ -37,7 +53,6 @@ pub fn calculate_execution_block_hash<E: EthSpec>(
 
     let rlp_blob_gas_used = payload.blob_gas_used().ok();
     let rlp_excess_blob_gas = payload.excess_blob_gas().ok();
-    let requests_root = execution_requests.map(|requests| requests.requests_hash());
 
     // Post-Gloas the execution block header commits to the block access list (EIP-7928) and
     // the slot number (EIP-7843). The BAL hash is the keccak of the payload's RLP-encoded
@@ -54,17 +69,103 @@ pub fn calculate_execution_block_hash<E: EthSpec>(
         rlp_blob_gas_used,
         rlp_excess_blob_gas,
         parent_beacon_block_root,
-        requests_root,
+        requests_hash,
         rlp_block_access_list_hash,
         slot_number,
     );
 
-    // Hash the RLP encoding of the block header.
-    let rlp_block_header = rlp_encode_block_header(&exec_block_header);
-    (
-        ExecutionBlockHash::from_root(keccak256(&rlp_block_header)),
-        rlp_transactions_root,
+    (exec_block_header, rlp_transactions_root)
+}
+
+#[derive(Debug)]
+pub enum PayloadRlpError {
+    InvalidRlp(alloy_rlp::Error),
+    BlockShape,
+    HeaderMismatch,
+    BlockHashMismatch,
+    TransactionsMismatch,
+    WithdrawalsMismatch,
+    VersionedHashes(crate::versioned_hashes::Error),
+}
+
+/// Bind post-Gloas replay input to the payload that consensus authenticated. The request hash
+/// must come from that envelope's typed requests and the versioned hashes from its signed bid.
+pub fn verify_payload_rlp<E: EthSpec>(
+    payload: &types::ExecutionPayloadGloas<E>,
+    parent_beacon_block_root: Hash256,
+    requests_hash: Hash256,
+    versioned_hashes: &[VersionedHash],
+    block_rlp: &[u8],
+) -> Result<(), PayloadRlpError> {
+    let mut remaining = block_rlp;
+    let PayloadView::List(items) =
+        Header::decode_raw(&mut remaining).map_err(PayloadRlpError::InvalidRlp)?
+    else {
+        return Err(PayloadRlpError::BlockShape);
+    };
+    let &[header, mut transactions, ommers, mut withdrawals] = items.as_slice() else {
+        return Err(PayloadRlpError::BlockShape);
+    };
+    if !remaining.is_empty() || ommers != [0xc0] {
+        return Err(PayloadRlpError::BlockShape);
+    }
+
+    let (expected_header, _) = execution_header(
+        ExecutionPayloadRef::Gloas(payload),
+        Some(parent_beacon_block_root),
+        Some(requests_hash),
+    );
+    if header != rlp_encode_block_header(&expected_header) {
+        return Err(PayloadRlpError::HeaderMismatch);
+    }
+    if ExecutionBlockHash::from_root(keccak256(header)) != payload.block_hash {
+        return Err(PayloadRlpError::BlockHashMismatch);
+    }
+
+    let PayloadView::List(transactions) =
+        Header::decode_raw(&mut transactions).map_err(PayloadRlpError::InvalidRlp)?
+    else {
+        return Err(PayloadRlpError::BlockShape);
+    };
+    if transactions.len() != payload.transactions.len() {
+        return Err(PayloadRlpError::TransactionsMismatch);
+    }
+    for (mut encoded, expected) in transactions.into_iter().zip(payload.transactions.iter()) {
+        // An EIP-2718 transaction is wrapped in an RLP byte string in the block body.
+        // Legacy transactions are RLP lists and already use the payload encoding.
+        let actual = match expected.first() {
+            Some(0xc0..=0xff) if encoded.first().is_some_and(|byte| *byte >= 0xc0) => encoded,
+            Some(0x00..=0x7f) if encoded.first().is_some_and(|byte| *byte < 0xc0) => {
+                Header::decode_bytes(&mut encoded, false).map_err(PayloadRlpError::InvalidRlp)?
+            }
+            _ => return Err(PayloadRlpError::TransactionsMismatch),
+        };
+        if actual != expected.as_ref() {
+            return Err(PayloadRlpError::TransactionsMismatch);
+        }
+    }
+
+    let PayloadView::List(withdrawals) =
+        Header::decode_raw(&mut withdrawals).map_err(PayloadRlpError::InvalidRlp)?
+    else {
+        return Err(PayloadRlpError::BlockShape);
+    };
+    if withdrawals.len() != payload.withdrawals.len()
+        || !withdrawals
+            .into_iter()
+            .zip(payload.withdrawals.iter())
+            .all(|(actual, expected)| {
+                actual == rlp_encode_withdrawal(&JsonWithdrawal::from(expected.clone()))
+            })
+    {
+        return Err(PayloadRlpError::WithdrawalsMismatch);
+    }
+
+    crate::versioned_hashes::verify_versioned_hashes(
+        ExecutionPayloadRef::Gloas(payload),
+        versioned_hashes,
     )
+    .map_err(PayloadRlpError::VersionedHashes)
 }
 
 /// RLP encode a withdrawal.

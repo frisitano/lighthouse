@@ -43,6 +43,9 @@ pub mod deneb;
 pub mod errors;
 mod is_valid_indexed_attestation;
 mod is_valid_indexed_payload_attestation;
+pub mod izar_block;
+mod izar_parent_effects;
+pub mod izar_parent_requests;
 pub mod process_operations;
 pub mod signature_sets;
 pub mod tests;
@@ -132,6 +135,10 @@ pub fn per_block_processing<E: EthSpec, Payload: AbstractExecPayload<E>>(
     state
         .fork_name(spec)
         .map_err(BlockProcessingError::InconsistentStateFork)?;
+
+    if let SignedBeaconBlock::Izar(signed) = signed_block {
+        return izar_block::process_izar_block(state, signed, verify_block_root, ctxt, spec);
+    }
 
     // Process deferred execution requests from the parent's envelope.
     if fork_name.gloas_enabled() {
@@ -351,7 +358,7 @@ pub fn process_randao<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
 
     // Update the current epoch RANDAO mix.
-    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal())?;
+    state.update_randao_mix(state.current_epoch(), block.body().randao_reveal()?)?;
 
     Ok(())
 }
@@ -546,10 +553,18 @@ pub fn compute_timestamp_at_slot<E: EthSpec>(
     block_slot: Slot,
     spec: &ChainSpec,
 ) -> Result<u64, ArithError> {
+    compute_timestamp_from_genesis(state.genesis_time(), block_slot, spec)
+}
+
+pub(crate) fn compute_timestamp_from_genesis(
+    genesis_time: u64,
+    block_slot: Slot,
+    spec: &ChainSpec,
+) -> Result<u64, ArithError> {
     let slots_since_genesis = block_slot.as_u64().safe_sub(spec.genesis_slot.as_u64())?;
     slots_since_genesis
         .safe_mul(spec.get_slot_duration().as_secs())
-        .and_then(|since_genesis| state.genesis_time().safe_add(since_genesis))
+        .and_then(|since_genesis| genesis_time.safe_add(since_genesis))
 }
 
 /// Process the parent block's deferred execution payload effects.
@@ -577,7 +592,7 @@ pub fn process_parent_execution_payload<E: EthSpec, Payload: AbstractExecPayload
     if bid_parent_block_hash != parent_bid.block_hash {
         // Parent was EMPTY -- no execution requests expected
         let is_empty = match requests {
-            ExecutionRequestsRef::Electra(_) => {
+            ExecutionRequestsRef::Electra(_) | ExecutionRequestsRef::Izar(_) => {
                 return Err(BeaconStateError::IncorrectStateVariant.into());
             }
             ExecutionRequestsRef::Gloas(requests) => *requests == ExecutionRequestsGloas::default(),
@@ -636,6 +651,8 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     requests: ExecutionRequestsRef<'_, E>,
     spec: &ChainSpec,
 ) -> Result<(), BlockProcessingError> {
+    // Reject request variants without the historical deposit list before settling payment.
+    let deposits = requests.deposits_gloas()?;
     let parent_bid = state.latest_execution_payload_bid()?;
     let parent_slot = parent_bid.slot;
     let parent_value = parent_bid.value;
@@ -671,7 +688,7 @@ pub fn apply_parent_execution_payload<E: EthSpec>(
     }
 
     // Process execution requests from the parent's payload
-    process_operations::process_deposit_requests(state, requests.deposits_gloas()?, spec)?;
+    process_operations::process_deposit_requests(state, deposits, spec)?;
     process_operations::process_withdrawal_requests(state, requests.withdrawals_gloas()?, spec)?;
     process_operations::process_consolidation_requests(
         state,
@@ -812,34 +829,7 @@ pub fn process_execution_payload_bid<E: EthSpec>(
             ExecutionPayloadBidInvalid::BadSignature.into()
         );
     } else {
-        let builder = state.get_builder(builder_index)?;
-
-        // Verify that the builder is active
-        block_verify!(
-            state.is_active_builder(builder_index, spec)?,
-            ExecutionPayloadBidInvalid::BuilderNotActive(builder_index).into()
-        );
-
-        // Verify that the builder is a payload builder
-        block_verify!(
-            builder.version == PAYLOAD_BUILDER_VERSION,
-            ExecutionPayloadBidInvalid::InvalidBuilderVersion {
-                builder_index,
-                version: builder.version,
-            }
-            .into()
-        );
-
-        // Verify that the builder has funds to cover the bid
-        block_verify!(
-            state.can_builder_cover_bid(builder_index, amount, spec)?,
-            ExecutionPayloadBidInvalid::InsufficientBalance {
-                builder_index,
-                builder_balance: builder.balance,
-                bid_value: amount,
-            }
-            .into()
-        );
+        verify_execution_payload_bid_builder(state, bid, spec)?;
 
         if verify_signatures.is_true() {
             block_verify!(
@@ -858,6 +848,55 @@ pub fn process_execution_payload_bid<E: EthSpec>(
         }
     }
 
+    apply_execution_payload_bid(state, bid, spec)
+}
+
+fn verify_execution_payload_bid_builder<E: EthSpec>(
+    state: &BeaconState<E>,
+    bid: &ExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let amount = bid.value;
+    let builder_index = bid.builder_index;
+    let builder = state.get_builder(builder_index)?;
+
+    // Verify that the builder is active
+    block_verify!(
+        state.is_active_builder(builder_index, spec)?,
+        ExecutionPayloadBidInvalid::BuilderNotActive(builder_index).into()
+    );
+
+    // Verify that the builder is a payload builder
+    block_verify!(
+        builder.version == PAYLOAD_BUILDER_VERSION,
+        ExecutionPayloadBidInvalid::InvalidBuilderVersion {
+            builder_index,
+            version: builder.version,
+        }
+        .into()
+    );
+
+    // Verify that the builder has funds to cover the bid
+    block_verify!(
+        state.can_builder_cover_bid(builder_index, amount, spec)?,
+        ExecutionPayloadBidInvalid::InsufficientBalance {
+            builder_index,
+            builder_balance: builder.balance,
+            bid_value: amount,
+        }
+        .into()
+    );
+
+    Ok(())
+}
+
+fn apply_execution_payload_bid<E: EthSpec>(
+    state: &mut BeaconState<E>,
+    bid: &ExecutionPayloadBid<E>,
+    spec: &ChainSpec,
+) -> Result<(), BlockProcessingError> {
+    let amount = bid.value;
+    let builder_index = bid.builder_index;
     // Verify commitments are under limit
     let max_blobs_per_block = spec.max_blobs_per_block(state.current_epoch()) as usize;
     block_verify!(

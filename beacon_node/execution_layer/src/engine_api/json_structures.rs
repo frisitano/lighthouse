@@ -8,7 +8,7 @@ use superstruct::superstruct;
 use types::data::{BlobsList, Cell, ColumnIndex};
 use types::execution::{
     BlockAccessList, ExecutionRequestsElectra, ExecutionRequestsGloas, ExecutionRequestsHeze,
-    ProgressiveTransactions, RequestType,
+    ExecutionRequestsIzar, ProgressiveTransactions, RequestType,
 };
 use types::kzg_ext::KzgCommitments;
 use types::{Blob, KzgProof};
@@ -575,6 +575,31 @@ impl<E: EthSpec> From<ExecutionRequests<E>> for JsonExecutionRequests {
     }
 }
 
+fn decode_request_list<T: Decode>(bytes: &[u8], kind: RequestType) -> Result<T, RequestsError> {
+    T::from_ssz_bytes(bytes).map_err(|e| {
+        RequestsError::DecodeError(format!("Failed to decode {kind:?}Request from EL: {e:?}"))
+    })
+}
+
+fn decode_request_batch<'a>(
+    bytes: &'a [u8],
+    index: usize,
+    previous: &mut Option<RequestType>,
+) -> Result<(RequestType, &'a [u8]), RequestsError> {
+    let Some((prefix, data)) = bytes.split_first() else {
+        return Err(RequestsError::EmptyRequest(index));
+    };
+    if data.is_empty() {
+        return Err(RequestsError::EmptyRequest(index));
+    }
+    let kind = RequestType::from_u8(*prefix).ok_or(RequestsError::InvalidPrefix(*prefix))?;
+    if previous.is_some_and(|prev| prev.to_u8() >= kind.to_u8()) {
+        return Err(RequestsError::InvalidOrdering);
+    }
+    *previous = Some(kind);
+    Ok((kind, data))
+}
+
 /// Parse an EIP-7685 `JsonExecutionRequests` list using the request types for the fork.
 ///
 /// Gloas uses progressive lists and removes the deposit-request count limit.
@@ -583,103 +608,127 @@ pub(crate) fn parse_execution_requests<E: EthSpec>(
     value: JsonExecutionRequests,
     fork_name: ForkName,
 ) -> Result<ExecutionRequests<E>, RequestsError> {
-    fn decode<T: Decode>(bytes: &[u8], kind: RequestType) -> Result<T, RequestsError> {
-        T::from_ssz_bytes(bytes).map_err(|e| {
-            RequestsError::DecodeError(format!("Failed to decode {kind:?}Request from EL: {e:?}"))
-        })
-    }
-
-    let mut requests = if fork_name.heze_enabled() {
+    let requests = if fork_name.izar_enabled() {
+        ExecutionRequests::Izar(ExecutionRequestsIzar::<E>::default())
+    } else if fork_name.heze_enabled() {
         ExecutionRequests::Heze(ExecutionRequestsHeze::<E>::default())
     } else if fork_name.gloas_enabled() {
         ExecutionRequests::Gloas(ExecutionRequestsGloas::<E>::default())
     } else {
         ExecutionRequests::Electra(ExecutionRequestsElectra::<E>::default())
     };
-    let mut prev_prefix: Option<RequestType> = None;
-    for (i, request) in value.0.into_iter().enumerate() {
-        // hex string
-        let decoded_bytes = hex::decode(request.strip_prefix("0x").unwrap_or(&request))
+    decode_execution_requests(value, requests)
+}
+
+fn decode_execution_requests<E: EthSpec>(
+    value: JsonExecutionRequests,
+    mut requests: ExecutionRequests<E>,
+) -> Result<ExecutionRequests<E>, RequestsError> {
+    let mut previous = None;
+    for (index, request) in value.0.into_iter().enumerate() {
+        let bytes = hex::decode(request.strip_prefix("0x").unwrap_or(&request))
             .map_err(RequestsError::InvalidHex)?;
-
-        // The first byte of each element is the `request_type` and the remaining bytes are the `request_data`.
-        // Elements with empty `request_data` **MUST** be excluded from the list.
-        let Some((prefix_byte, request_bytes)) = decoded_bytes.split_first() else {
-            return Err(RequestsError::EmptyRequest(i));
-        };
-        if request_bytes.is_empty() {
-            return Err(RequestsError::EmptyRequest(i));
-        }
-        // Elements of the list **MUST** be ordered by `request_type` in ascending order
-        let current_prefix =
-            RequestType::from_u8(*prefix_byte).ok_or(RequestsError::InvalidPrefix(*prefix_byte))?;
-        if let Some(prev) = prev_prefix
-            && prev.to_u8() >= current_prefix.to_u8()
-        {
-            return Err(RequestsError::InvalidOrdering);
-        }
-        prev_prefix = Some(current_prefix);
-
+        let (kind, data) = decode_request_batch(&bytes, index, &mut previous)?;
         match &mut requests {
-            ExecutionRequests::Electra(requests) => match current_prefix {
+            ExecutionRequests::Izar(requests) => match kind {
+                RequestType::Withdrawal => requests.withdrawals = decode_request_list(data, kind)?,
+                RequestType::Consolidation => {
+                    requests.consolidations = decode_request_list(data, kind)?
+                }
+                RequestType::BuilderDeposit => {
+                    requests.builder_deposits = decode_request_list(data, kind)?
+                }
+                RequestType::BuilderExit => {
+                    requests.builder_exits = decode_request_list(data, kind)?
+                }
+                RequestType::VoluntaryExit => {
+                    requests.voluntary_exits = decode_request_list(data, kind)?
+                }
+                RequestType::SweepThreshold => {
+                    requests.sweep_thresholds = decode_request_list(data, kind)?
+                }
+                RequestType::CredentialDeposit => {
+                    requests.credential_deposits = decode_request_list(data, kind)?
+                }
+                RequestType::CredentialTopUp => {
+                    requests.credential_top_ups = decode_request_list(data, kind)?
+                }
+                RequestType::Deposit
+                | RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration => return Err(RequestsError::VariantMismatch),
+            },
+            ExecutionRequests::Electra(requests) => match kind {
                 RequestType::Deposit => {
-                    requests.deposits = decode(request_bytes, current_prefix)?;
+                    requests.deposits = decode_request_list(data, kind)?;
                 }
                 RequestType::Withdrawal => {
-                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                    requests.withdrawals = decode_request_list(data, kind)?;
                 }
                 RequestType::Consolidation => {
-                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                    requests.consolidations = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderDeposit
                 | RequestType::BuilderExit
                 | RequestType::ValidatorPqRegistration
-                | RequestType::BuilderPqRegistration => {
+                | RequestType::BuilderPqRegistration
+                | RequestType::VoluntaryExit
+                | RequestType::SweepThreshold
+                | RequestType::CredentialDeposit
+                | RequestType::CredentialTopUp => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
-            ExecutionRequests::Gloas(requests) => match current_prefix {
+            ExecutionRequests::Gloas(requests) => match kind {
                 RequestType::Deposit => {
-                    requests.deposits = decode(request_bytes, current_prefix)?;
+                    requests.deposits = decode_request_list(data, kind)?;
                 }
                 RequestType::Withdrawal => {
-                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                    requests.withdrawals = decode_request_list(data, kind)?;
                 }
                 RequestType::Consolidation => {
-                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                    requests.consolidations = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderDeposit => {
-                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                    requests.builder_deposits = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderExit => {
-                    requests.builder_exits = decode(request_bytes, current_prefix)?;
+                    requests.builder_exits = decode_request_list(data, kind)?;
                 }
-                RequestType::ValidatorPqRegistration | RequestType::BuilderPqRegistration => {
+                RequestType::ValidatorPqRegistration
+                | RequestType::BuilderPqRegistration
+                | RequestType::VoluntaryExit
+                | RequestType::SweepThreshold
+                | RequestType::CredentialDeposit
+                | RequestType::CredentialTopUp => {
                     return Err(RequestsError::VariantMismatch);
                 }
             },
-            ExecutionRequests::Heze(requests) => match current_prefix {
+            ExecutionRequests::Heze(requests) => match kind {
                 RequestType::Deposit => {
-                    requests.deposits = decode(request_bytes, current_prefix)?;
+                    requests.deposits = decode_request_list(data, kind)?;
                 }
                 RequestType::Withdrawal => {
-                    requests.withdrawals = decode(request_bytes, current_prefix)?;
+                    requests.withdrawals = decode_request_list(data, kind)?;
                 }
                 RequestType::Consolidation => {
-                    requests.consolidations = decode(request_bytes, current_prefix)?;
+                    requests.consolidations = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderDeposit => {
-                    requests.builder_deposits = decode(request_bytes, current_prefix)?;
+                    requests.builder_deposits = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderExit => {
-                    requests.builder_exits = decode(request_bytes, current_prefix)?;
+                    requests.builder_exits = decode_request_list(data, kind)?;
                 }
                 RequestType::ValidatorPqRegistration => {
-                    requests.validator_pq_registrations = decode(request_bytes, current_prefix)?;
+                    requests.validator_pq_registrations = decode_request_list(data, kind)?;
                 }
                 RequestType::BuilderPqRegistration => {
-                    requests.builder_pq_registrations = decode(request_bytes, current_prefix)?;
+                    requests.builder_pq_registrations = decode_request_list(data, kind)?;
                 }
+                RequestType::VoluntaryExit
+                | RequestType::SweepThreshold
+                | RequestType::CredentialDeposit
+                | RequestType::CredentialTopUp => return Err(RequestsError::VariantMismatch),
             },
         }
     }
@@ -693,9 +742,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsElectra<E> 
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Electra)? {
             ExecutionRequests::Electra(requests) => Ok(requests),
-            ExecutionRequests::Gloas(_) | ExecutionRequests::Heze(_) => {
-                Err(RequestsError::VariantMismatch)
-            }
+            _ => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -706,9 +753,7 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsGloas<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Gloas)? {
             ExecutionRequests::Gloas(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) | ExecutionRequests::Heze(_) => {
-                Err(RequestsError::VariantMismatch)
-            }
+            _ => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -719,9 +764,18 @@ impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsHeze<E> {
     fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
         match parse_execution_requests::<E>(value, ForkName::Heze)? {
             ExecutionRequests::Heze(requests) => Ok(requests),
-            ExecutionRequests::Electra(_) | ExecutionRequests::Gloas(_) => {
-                Err(RequestsError::VariantMismatch)
-            }
+            _ => Err(RequestsError::VariantMismatch),
+        }
+    }
+}
+
+impl<E: EthSpec> TryFrom<JsonExecutionRequests> for ExecutionRequestsIzar<E> {
+    type Error = RequestsError;
+
+    fn try_from(value: JsonExecutionRequests) -> Result<Self, Self::Error> {
+        match parse_execution_requests::<E>(value, ForkName::Izar)? {
+            ExecutionRequests::Izar(requests) => Ok(requests),
+            _ => Err(RequestsError::VariantMismatch),
         }
     }
 }
@@ -1486,6 +1540,100 @@ mod tests {
 
     fn singleton_progressive_list<T: Clone, N: Unsigned>(x: &T) -> ProgressiveVariableList<T, N> {
         ProgressiveVariableList::new(vec![x.clone()]).unwrap()
+    }
+
+    #[test]
+    fn izar_private_funding_matches_shared_vectors() {
+        use tree_hash::TreeHash;
+        use types::execution::ParentExecutionRequests;
+
+        // Mixed 0x07 through 0x0a vector from the reviewed execution and consensus specs.
+        let batches = [
+            concat!(
+                "0x0711111111111111111111111111111111111111111111111111111111111111111111",
+                "111111111111",
+            ),
+            concat!(
+                "0x0800000000000000000000000000000000000000000000000000000000000000000000",
+                "00000000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            concat!(
+                "0x0920a6dc5f2410de5675850cad364e7931d0b39b9bac15e3055949a8ea874d0a675ac0",
+                "98ff3f1c1316000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d",
+                "1e1f2021222324252627000102030405060708090a0b0c0d0e0f10111213141516171819",
+                "1a1b1c1d1e1f15cd5b07000000000100000000000000015bac1ff3ebe91373130b613c31",
+                "d1419a60a4b3609dd87d8b265863ba078bc62832230c54bdf6c900010203040506070809",
+                "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000102030405",
+                "060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f15cd5b0700000000ffff",
+                "ffffffffffff",
+            ),
+            concat!(
+                "0x0a42424242424242424242424242424242424242424242424242424242424242424242",
+                "4242424242420100000000000000",
+            ),
+        ];
+        let json = JsonExecutionRequests(batches.map(str::to_owned).to_vec());
+        let payload =
+            ExecutionRequestsIzar::<types::MinimalEthSpec>::try_from(json.clone()).unwrap();
+        let encoded: Vec<_> = payload
+            .get_execution_requests_list()
+            .into_iter()
+            .map(|bytes| format!("0x{}", hex::encode(bytes)))
+            .collect();
+        assert_eq!(encoded, json.0);
+        assert_eq!(payload.credential_deposits.len(), 2);
+        assert_eq!(payload.credential_top_ups.len(), 1);
+        assert_eq!(
+            format!("{:#x}", payload.requests_hash()),
+            "0x60d8453a87abb40a0dcfb652b724162b22824224d5c721160c9a1b2a00d18ee1",
+        );
+        assert_eq!(
+            format!("{:#x}", payload.tree_hash_root()),
+            "0xdc879aab4d79ceee17d1d256e67b348dc9f5f104d5998ecd1b2d8a6b027c426c",
+        );
+        let carriage = ParentExecutionRequests::from(payload.clone());
+        assert_eq!(
+            format!("{:#x}", carriage.tree_hash_root()),
+            "0xe21805c2837cbde5e4fd7d18c0cc3046c47afb9f15b4acfbeb72bdf1d21c73bb",
+        );
+        assert_eq!(carriage.izar_payload(), Some(payload));
+        assert!(carriage.heze_payload().is_none());
+        assert!(ExecutionRequestsHeze::<types::MinimalEthSpec>::try_from(json).is_err());
+    }
+
+    #[test]
+    fn izar_rejects_retired_and_malformed_funding_batches() {
+        type Requests = ExecutionRequestsIzar<types::MinimalEthSpec>;
+
+        for retired in ["0x0000", "0x0500", "0x0600"] {
+            assert!(matches!(
+                Requests::try_from(JsonExecutionRequests(vec![retired.to_owned()])),
+                Err(RequestsError::VariantMismatch)
+            ));
+        }
+        for (kind, record_bytes) in [("09", 128), ("0a", 48)] {
+            let batch = |length| format!("0x{kind}{}", "00".repeat(length));
+            assert!(
+                Requests::try_from(JsonExecutionRequests(vec![batch(32 * record_bytes)])).is_ok()
+            );
+            for invalid in [batch(0), batch(record_bytes - 1), batch(33 * record_bytes)] {
+                assert!(Requests::try_from(JsonExecutionRequests(vec![invalid])).is_err());
+            }
+            assert!(matches!(
+                Requests::try_from(JsonExecutionRequests(vec![
+                    batch(record_bytes),
+                    batch(record_bytes)
+                ])),
+                Err(RequestsError::InvalidOrdering)
+            ));
+        }
+        assert!(matches!(
+            Requests::try_from(JsonExecutionRequests(vec![
+                format!("0x0a{}", "00".repeat(48)),
+                format!("0x09{}", "00".repeat(128)),
+            ])),
+            Err(RequestsError::InvalidOrdering)
+        ));
     }
 
     #[test]

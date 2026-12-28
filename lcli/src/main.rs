@@ -6,6 +6,8 @@ mod indexed_attestations;
 mod mnemonic_validators;
 mod mock_el;
 mod parse_ssz;
+mod replay_fork_choice;
+mod replay_paired_history;
 mod skip_slots;
 mod state_root;
 mod transition_blocks;
@@ -657,7 +659,32 @@ fn main() {
                         .display_order(0)
                 )
         )
+        .subcommand(replay_paired_history::command())
+        .subcommand(replay_fork_choice::command())
         .get_matches();
+
+    if let Some(command) = matches.subcommand_matches("replay-fork-choice") {
+        match replay_fork_choice::run(command) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(command) = matches.subcommand_matches("replay-paired-history") {
+        let report = replay_paired_history::run(command);
+        match serde_json::to_string(&report) {
+            Ok(json) => println!("{json}"),
+            Err(error) => {
+                eprintln!("Failed to serialize replay report: {error}");
+                process::exit(1);
+            }
+        }
+        process::exit(if report.succeeded() { 0 } else { 1 });
+    }
 
     let result = matches
         .get_one::<String>("spec")

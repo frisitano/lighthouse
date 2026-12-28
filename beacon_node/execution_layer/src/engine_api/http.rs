@@ -1491,10 +1491,9 @@ impl HttpJsonRpc {
                     Err(Error::RequiredMethodUnsupported("engine_getPayloadV6"))
                 }
             }
-            ForkName::Base | ForkName::Altair => Err(Error::UnsupportedForkVariant(format!(
-                "called get_payload with {}",
-                fork_name
-            ))),
+            ForkName::Base | ForkName::Altair | ForkName::Izar => Err(
+                Error::UnsupportedForkVariant(format!("called get_payload with {}", fork_name)),
+            ),
         }
     }
 

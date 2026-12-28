@@ -2,7 +2,7 @@ use super::*;
 use crate::VerifySignatures;
 use crate::common::{
     get_attestation_participation_flag_indices, increase_balance, initiate_validator_exit,
-    remove_builder_pq_registration, remove_validator_pq_registration, slash_validator,
+    slash_validator,
 };
 use crate::per_block_processing::errors::{BlockProcessingError, ExitInvalid, IntoWithIndex};
 use crate::per_block_processing::verify_payload_attestation::verify_payload_attestation;
@@ -28,7 +28,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
 
     process_proposer_slashings(
         state,
-        &block_body.proposer_slashings().to_cow_slice(),
+        &block_body.proposer_slashings()?.to_cow_slice(),
         verify_signatures,
         ctxt,
         spec,
@@ -54,7 +54,7 @@ pub fn process_operations<E: EthSpec, Payload: AbstractExecPayload<E>>(
     }
     process_exits(
         state,
-        &block_body.voluntary_exits().to_cow_slice(),
+        &block_body.voluntary_exits()?.to_cow_slice(),
         verify_signatures,
         spec,
     )?;
@@ -101,7 +101,7 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
     let checks: [(&str, usize, usize); 7] = [
         (
             "proposer_slashings",
-            block_body.proposer_slashings().len(),
+            block_body.proposer_slashings()?.len(),
             E::MaxProposerSlashings::to_usize(),
         ),
         (
@@ -118,7 +118,7 @@ pub fn verify_operation_list_lengths<E: EthSpec, Payload: AbstractExecPayload<E>
         ("deposits", block_body.deposits().len(), 0),
         (
             "voluntary_exits",
-            block_body.voluntary_exits().len(),
+            block_body.voluntary_exits()?.len(),
             E::MaxVoluntaryExits::to_usize(),
         ),
         (
@@ -347,6 +347,12 @@ pub mod gloas {
         spec: &ChainSpec,
     ) -> Result<(), BlockProcessingError> {
         let proposer_index = ctxt.get_proposer_index(state, spec)?;
+        let izar = state.fork_name_unchecked().izar_enabled();
+        let participation_weights = if izar {
+            [15, types::consts::altair::TIMELY_TARGET_WEIGHT, 15]
+        } else {
+            PARTICIPATION_FLAG_WEIGHTS
+        };
         let previous_epoch = ctxt.previous_epoch;
         let current_epoch = ctxt.current_epoch;
 
@@ -411,7 +417,7 @@ pub mod gloas {
             // [New in Gloas:EIP7732]
             let mut will_set_new_flag = false;
 
-            for (flag_index, &weight) in PARTICIPATION_FLAG_WEIGHTS.iter().enumerate() {
+            for (flag_index, &weight) in participation_weights.iter().enumerate() {
                 let mut epoch_participation = state.get_epoch_participation_mut(
                     data.target.epoch,
                     previous_epoch,
@@ -425,8 +431,17 @@ pub mod gloas {
 
                     if !validator_participation.has_flag(flag_index)? {
                         validator_participation.add_flag(flag_index)?;
+                        let mut attester_base_reward = state.get_base_reward(index)?;
+                        if izar {
+                            let set = state.get_izar_attesting_set(data.target.epoch)?;
+                            if set.orbit.iter().any(|&member| member == index as u64) {
+                                attester_base_reward = attester_base_reward
+                                    .safe_mul(set.orbit_candidate_count)?
+                                    .safe_div(set.orbit.len() as u64)?;
+                            }
+                        }
                         proposer_reward_numerator
-                            .safe_add_assign(state.get_base_reward(index)?.safe_mul(weight)?)?;
+                            .safe_add_assign(attester_base_reward.safe_mul(weight)?)?;
                         will_set_new_flag = true;
 
                         update_progressive_balances_on_attestation(
@@ -614,7 +629,7 @@ fn initiate_builder_exit<E: EthSpec>(
     let current_epoch = state.current_epoch();
     let builder = state
         .builders_mut()?
-        .get_mut(builder_index as usize)
+        .into_get_mut(builder_index as usize)
         .ok_or(BeaconStateError::UnknownBuilder(builder_index))?;
 
     // Return if builder already initiated exit
@@ -624,12 +639,6 @@ fn initiate_builder_exit<E: EthSpec>(
 
     // Set builder exit epoch
     builder.withdrawable_epoch = current_epoch.safe_add(spec.min_builder_withdrawability_delay)?;
-
-    // [New in Heze:EIP8483]
-    if state.fork_name_unchecked().heze_enabled() {
-        let builder_pubkey = state.get_builder(builder_index)?.pubkey;
-        remove_builder_pq_registration(state, &builder_pubkey)?;
-    }
 
     Ok(())
 }
@@ -968,7 +977,7 @@ fn process_builder_deposit_request<E: EthSpec>(
             let current_epoch = state.current_epoch();
             let builder = state
                 .builders_mut()?
-                .get_mut(builder_index)
+                .into_get_mut(builder_index)
                 .ok_or(BeaconStateError::UnknownBuilder(builder_index as u64))?;
 
             if builder.withdrawable_epoch != spec.far_future_epoch && builder.balance == 0 {
@@ -1200,11 +1209,6 @@ pub fn process_consolidation_request<E: EthSpec>(
             target_index: target_index as u64,
         })?;
 
-    // [New in Heze:EIP8483]
-    if state.fork_name_unchecked().heze_enabled() {
-        remove_validator_pq_registration(state, source_index)?;
-    }
-
     Ok(())
 }
 
@@ -1290,10 +1294,10 @@ fn process_validator_pq_registration_request<E: EthSpec>(
         if request.sweep_threshold != 0 {
             return Ok(());
         }
-        // Verify the target is active
-        if !state
-            .get_validator(target_index as usize)?
-            .is_active_at(state.current_epoch())
+        // Verify the target is active and has not initiated an exit.
+        let target_validator = state.get_validator(target_index as usize)?;
+        if !target_validator.is_active_at(state.current_epoch())
+            || target_validator.exit_epoch != spec.far_future_epoch
         {
             return Ok(());
         }

@@ -1232,12 +1232,13 @@ async fn validator_pq_registration_requests() {
         ]
     );
 
-    // An exit removes the registration, and an exited validator cannot register again.
+    // An exit retains the registration, and an exited validator cannot overwrite it.
     initiate_validator_exit(&mut state, 0, &spec).unwrap();
-    assert_eq!(
-        validator_pq_registrations(&state),
-        vec![validator_pq_registration(1, pq_data(3, 3), 1, 0, 3)]
-    );
+    let retained_registrations = vec![
+        validator_pq_registration(0, pq_data(2, 2), 0, 7, 3),
+        validator_pq_registration(1, pq_data(3, 3), 1, 0, 3),
+    ];
+    assert_eq!(validator_pq_registrations(&state), retained_registrations);
     let requests = [validator_pq_registration_request(
         &state,
         0,
@@ -1247,7 +1248,7 @@ async fn validator_pq_registration_requests() {
     )];
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    assert_eq!(validator_pq_registrations(&state).len(), 1);
+    assert_eq!(validator_pq_registrations(&state), retained_registrations);
 }
 
 #[tokio::test]
@@ -1302,8 +1303,8 @@ async fn validator_pq_consolidation_requests() {
         ]
     );
 
-    // A validator cannot consolidate into a target that is not active.
-    state.get_validator_mut(1).unwrap().activation_epoch = spec.far_future_epoch;
+    // A validator cannot consolidate into an active target that has initiated an exit.
+    initiate_validator_exit(&mut state, 1, &spec).unwrap();
     let requests = [validator_pq_registration_request(
         &state,
         3,
@@ -1314,10 +1315,17 @@ async fn validator_pq_consolidation_requests() {
     process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
     assert_eq!(validator_pq_registrations(&state).len(), 3);
+
+    // A validator also cannot consolidate into a target that is not active.
+    state.get_validator_mut(1).unwrap().exit_epoch = spec.far_future_epoch;
+    state.get_validator_mut(1).unwrap().activation_epoch = spec.far_future_epoch;
+    process_operations::process_validator_pq_registration_requests(&mut state, &requests, &spec)
+        .unwrap();
+    assert_eq!(validator_pq_registrations(&state).len(), 3);
 }
 
 #[tokio::test]
-async fn validator_exit_moves_last_pq_registration() {
+async fn validator_exits_keep_pq_registration_order() {
     let (mut state, spec) = get_heze_state().await;
     let address = Address::repeat_byte(0x42);
     for index in 0..4 {
@@ -1346,19 +1354,10 @@ async fn validator_exit_moves_last_pq_registration() {
         .unwrap();
     }
 
-    // A validator exit moves the last registration into the place of its own, keeping its slot.
+    let registrations = validator_pq_registrations(&state);
     initiate_validator_exit(&mut state, 1, &spec).unwrap();
-    let indices_and_slots = |state: &BeaconState<Spec>| {
-        validator_pq_registrations(state)
-            .iter()
-            .map(|registration| (registration.validator_index, registration.slot.as_u64()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3), (2, 2)]);
-
-    // A validator exit with the last registration only drops it.
     initiate_validator_exit(&mut state, 2, &spec).unwrap();
-    assert_eq!(indices_and_slots(&state), vec![(0, 0), (3, 3)]);
+    assert_eq!(validator_pq_registrations(&state), registrations);
 }
 
 #[tokio::test]
@@ -1421,7 +1420,7 @@ async fn builder_pq_registration_requests() {
         ]
     );
 
-    // A builder exit removes the registration. The builders must be active to exit.
+    // A builder exit retains the registration. The builders must be active to exit.
     *state.finalized_checkpoint_mut() = Checkpoint {
         epoch: Epoch::new(1),
         root: Hash256::ZERO,
@@ -1431,14 +1430,283 @@ async fn builder_pq_registration_requests() {
         pubkey: builder_0,
     }];
     process_operations::process_builder_exit_requests(&mut state, &exit_requests, &spec).unwrap();
+    let retained_registrations = vec![
+        registration(builder_0, Bytes40::repeat_byte(3), 3),
+        registration(builder_1, Bytes40::repeat_byte(1), 3),
+    ];
     assert_eq!(
         state.builder_pq_registrations().unwrap().to_vec(),
-        vec![registration(builder_1, Bytes40::repeat_byte(1), 3)]
+        retained_registrations
     );
 
     // An exited builder cannot register.
     let requests = [request(builder_0, address, Bytes40::repeat_byte(4))];
     process_operations::process_builder_pq_registration_requests(&mut state, &requests, &spec)
         .unwrap();
-    assert_eq!(state.builder_pq_registrations().unwrap().len(), 1);
+    assert_eq!(
+        state.builder_pq_registrations().unwrap().to_vec(),
+        retained_registrations
+    );
+}
+
+#[tokio::test]
+async fn izar_registry_upgrade_uses_finalized_validator_registrations() {
+    use crate::upgrade::izar_registry::upgrade_validators_to_izar;
+    use types::pq_verification::{XmssPublicKey, legacy_xmss_pubkey};
+
+    let (mut state, spec) = get_heze_state().await;
+    let address = Address::repeat_byte(0x42);
+    set_withdrawal_address(
+        &mut state,
+        0,
+        spec.compounding_withdrawal_prefix_byte,
+        address,
+    );
+    initiate_validator_exit(&mut state, 0, &spec).unwrap();
+
+    let finalized_epoch = Epoch::new(1);
+    state.finalized_checkpoint_mut().epoch = finalized_epoch;
+    let finalized_slot = finalized_epoch.start_slot(Spec::slots_per_epoch());
+    let registrations = state.validator_pq_registrations_mut().unwrap();
+    for (validator_index, target_index, slot) in [
+        (0, 0, finalized_slot),
+        (1, 1, finalized_slot + 1),
+        (2, 0, finalized_slot),
+    ] {
+        registrations
+            .push(ValidatorPqRegistration {
+                validator_index,
+                pq_data: Bytes80::repeat_byte(0x31),
+                target_index,
+                sweep_threshold: 1,
+                slot,
+            })
+            .unwrap();
+    }
+
+    let pre = state.as_heze().unwrap();
+    let post = upgrade_validators_to_izar(pre, &spec, 8_192_000_000_000).unwrap();
+    assert_eq!(post.len(), pre.validators.len());
+    assert_eq!(post[0].pubkey, XmssPublicKey::from([0x31; 40]));
+    assert_eq!(post[0].vrf_root, Bytes40::repeat_byte(0x31));
+    assert_eq!(post[0].execution_address, address);
+    assert_eq!(
+        post[0].exit_epoch,
+        pre.validators.get(0).unwrap().exit_epoch
+    );
+    assert_eq!(
+        post[0].max_effective_balance,
+        pre.validators
+            .get(0)
+            .unwrap()
+            .get_max_effective_balance(&spec, ForkName::Heze)
+    );
+    for index in [1, 2] {
+        let legacy_key = pre.validators.get(index).unwrap().pubkey.serialize();
+        assert_eq!(post[index].pubkey, legacy_xmss_pubkey(&legacy_key));
+    }
+}
+
+#[tokio::test]
+async fn izar_migration_preserves_heze_bid_commitment_and_rebuilds_committees() {
+    use crate::{
+        per_block_processing::izar_block::{IzarProposalError, verify_izar_block_proposal},
+        upgrade::izar::{IzarUpgradeParameters, upgrade_heze_state},
+    };
+    use ssz::{Decode, Encode};
+    use tree_hash::TreeHash;
+
+    let (mut state, spec) = get_heze_state().await;
+    let fork_epoch = Epoch::new(2);
+    let slots_per_epoch = Spec::slots_per_epoch();
+    *state.slot_mut() = fork_epoch.start_slot(slots_per_epoch);
+    let pre = state.as_heze_mut().unwrap();
+    pre.latest_execution_payload_bid.slot = pre.slot - 2;
+    pre.latest_execution_payload_bid.execution_requests_root = Hash256::repeat_byte(0x43);
+    for index in 0..pre.validators.len() {
+        pre.validator_pq_registrations
+            .push(ValidatorPqRegistration {
+                validator_index: index as u64,
+                target_index: index as u64,
+                pq_data: Bytes80::repeat_byte(u8::try_from(index + 1).unwrap()),
+                sweep_threshold: 32,
+                slot: Slot::new(0),
+            })
+            .unwrap();
+    }
+
+    let parameters = IzarUpgradeParameters {
+        fork_epoch,
+        fork_version: [9, 0, 0, 0],
+        max_effective_balance: 8_192_000_000_000,
+        unregistered_withdrawability_delay: Epoch::new(16_384),
+        core_size: 7_168,
+        orbit_size: 1_024,
+    };
+    let old_bid = state.latest_execution_payload_bid().unwrap().clone();
+    let migrated = upgrade_heze_state(&state, &spec, &parameters).unwrap();
+    assert_eq!(migrated.slot, state.slot());
+    assert_eq!(migrated.fork.epoch, fork_epoch);
+    assert_eq!(migrated.latest_execution_payload_bid, old_bid);
+    assert_eq!(migrated.validators.len(), state.validators().len());
+    assert_eq!(
+        migrated.proposer_lookahead.len() as u64,
+        2 * slots_per_epoch
+    );
+    let attesting_set = migrated
+        .attesting_sets
+        .get(fork_epoch.as_usize() % 3)
+        .unwrap();
+    assert_eq!(attesting_set.epoch, fork_epoch);
+    assert_eq!(attesting_set.core.len(), migrated.validators.len());
+    let bytes = migrated.as_ssz_bytes();
+    let decoded = BeaconStateIzar::<Spec>::from_ssz_bytes(&bytes).unwrap();
+    assert_eq!(decoded.tree_hash_root(), migrated.tree_hash_root());
+
+    use types::pq_verification::{VrfProof, XmssSignature};
+    let proposer_index = *decoded.proposer_lookahead.get(0).unwrap();
+    let slot = state.slot();
+    let slot_number = u32::try_from(slot.as_u64()).unwrap();
+    let xmss_key = xmss::XmssSecretKey::from_seed_pruned(&[3; 32], 0..=3).unwrap();
+    let vrf_key = lean_vrf::VrfKey::pruned([7; 32], slot_number..=slot_number).unwrap();
+    let builder_key = xmss::XmssSecretKey::from_seed_pruned(&[8; 32], 0..=3).unwrap();
+
+    let pre = state.as_heze_mut().unwrap();
+    let mut pq_data = [0; 80];
+    pq_data[..40].copy_from_slice(xmss_key.public_key().as_bytes());
+    pq_data[40..].copy_from_slice(&vrf_key.root());
+    pre.validator_pq_registrations
+        .get_mut(proposer_index as usize)
+        .unwrap()
+        .pq_data = pq_data.into();
+    let mut historical = execution::ExecutionRequestsHeze::<Spec>::default();
+    for bytes in [[0x42; 48], izar_pending_pubkey(&xmss_key.public_key()).0] {
+        historical
+            .deposits
+            .push(DepositRequest {
+                pubkey: PublicKeyBytes::deserialize(&bytes).unwrap(),
+                withdrawal_credentials: Hash256::ZERO,
+                amount: 1,
+                signature: SignatureBytes::empty(),
+                index: historical.deposits.len() as u64,
+            })
+            .unwrap();
+    }
+    pre.latest_execution_payload_bid.execution_requests_root = historical.tree_hash_root();
+    let legacy_builder = KEYPAIRS[VALIDATOR_COUNT].pk.compress();
+    pre.builders
+        .push(Builder {
+            pubkey: legacy_builder,
+            version: 0,
+            execution_address: Address::repeat_byte(0x44),
+            balance: 32_000_000_000,
+            deposit_epoch: Epoch::new(0),
+            withdrawable_epoch: spec.far_future_epoch,
+        })
+        .unwrap();
+    pre.builder_pq_registrations
+        .push(BuilderPqRegistration {
+            builder_pubkey: legacy_builder,
+            pq_data: Bytes40::from(builder_key.public_key().to_bytes()),
+            slot,
+        })
+        .unwrap();
+    let mut migrated = upgrade_heze_state(&state, &spec, &parameters).unwrap();
+    let vrf_proof = vrf_key.proof(slot_number).unwrap();
+    let body = BeaconBlockBodyIzar {
+        randao_reveal: VrfProof::from_ssz_bytes(vrf_proof.as_flattened()).unwrap(),
+        graffiti: Graffiti::default(),
+        proposer_slashings: Default::default(),
+        attester_slashings: Default::default(),
+        attestations: Default::default(),
+        signed_execution_payload_bid: SignedExecutionPayloadBidIzar {
+            message: ExecutionPayloadBid {
+                parent_block_hash: migrated.latest_execution_payload_bid.block_hash,
+                slot,
+                builder_index: consts::gloas::BUILDER_INDEX_SELF_BUILD,
+                ..ExecutionPayloadBid::default()
+            },
+            signature: XmssSignature::empty(),
+        },
+        parent_execution_requests: execution::ParentExecutionRequests::from(historical),
+    };
+    let message = BeaconBlockIzar {
+        slot,
+        proposer_index,
+        parent_root: Hash256::ZERO,
+        state_root: migrated.tree_hash_root(),
+        body,
+    };
+    let domain = spec.compute_domain(
+        Domain::BeaconProposer,
+        migrated.fork.current_version,
+        migrated.genesis_validators_root,
+    );
+    let root = message.signing_root(domain);
+    let mut signing_message = [0; xmss::XMSS_MESSAGE_BYTES_LEN];
+    signing_message[..32].copy_from_slice(root.as_slice());
+    let signature = xmss_key.sign(&signing_message, 0).unwrap();
+    let signed = SignedBeaconBlockIzar { message, signature };
+    let verified = verify_izar_block_proposal(&migrated, &signed, &spec).unwrap();
+    assert!(matches!(
+        verified,
+        crate::per_block_processing::izar_parent_requests::VerifiedParentRequests::Heze(_)
+    ));
+    let pending_before = migrated.pending_deposits.clone();
+    let mut after_parent = migrated.clone();
+    crate::per_block_processing::izar_parent_effects::apply_izar_parent_effects(
+        &mut after_parent,
+        &verified,
+        &spec,
+        parameters.max_effective_balance,
+    )
+    .unwrap();
+    assert_eq!(after_parent.pending_deposits, pending_before);
+
+    let mut invalid = signed.clone();
+    invalid.signature = XmssSignature::empty();
+    assert!(matches!(
+        verify_izar_block_proposal(&migrated, &invalid, &spec),
+        Err(IzarProposalError::BadProposerSignature)
+    ));
+
+    let sign_at_leaf = |key: &xmss::XmssSecretKey, root: Hash256, leaf| {
+        let mut input = [0; xmss::XMSS_MESSAGE_BYTES_LEN];
+        input[..32].copy_from_slice(root.as_slice());
+        key.sign(&input, leaf).unwrap()
+    };
+    let builder_domain = spec.compute_domain(
+        Domain::BeaconBuilder,
+        migrated.fork.current_version,
+        migrated.genesis_validators_root,
+    );
+    let mut external = signed.clone();
+    external
+        .message
+        .body
+        .signed_execution_payload_bid
+        .message
+        .builder_index = 0;
+    let bid = &mut external.message.body.signed_execution_payload_bid;
+    bid.signature = sign_at_leaf(&builder_key, bid.message.signing_root(builder_domain), 0);
+    external.signature = sign_at_leaf(&xmss_key, external.message.signing_root(domain), 1);
+    assert!(verify_izar_block_proposal(&migrated, &external, &spec).is_ok());
+
+    let bid = &mut external.message.body.signed_execution_payload_bid;
+    bid.signature = sign_at_leaf(&builder_key, bid.message.signing_root(domain), 1);
+    external.signature = sign_at_leaf(&xmss_key, external.message.signing_root(domain), 2);
+    assert!(matches!(
+        verify_izar_block_proposal(&migrated, &external, &spec),
+        Err(IzarProposalError::BadBidSignature)
+    ));
+
+    migrated
+        .validators
+        .get_mut(proposer_index as usize)
+        .unwrap()
+        .vrf_root = Bytes40::ZERO;
+    assert!(matches!(
+        verify_izar_block_proposal(&migrated, &signed, &spec),
+        Err(IzarProposalError::BadRandaoReveal)
+    ));
 }

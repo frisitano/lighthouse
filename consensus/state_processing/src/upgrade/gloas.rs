@@ -321,7 +321,7 @@ fn onboard_builders_from_pending_deposits<E: EthSpec>(
         "Onboarded builders at the gloas fork transition"
     );
 
-    *state.builders_mut()? = ProgressiveList::try_from_iter(builders)?;
+    *state.builders_gloas_mut()? = ProgressiveList::try_from_iter(builders)?;
     state.set_pending_deposits_from_iter(pending_deposits)?;
 
     Ok(())

@@ -1,6 +1,6 @@
 # To download/extract nightly tests, run:
 # CONSENSUS_SPECS_TEST_VERSION=nightly make
-CONSENSUS_SPECS_TEST_VERSION ?= v1.7.0
+CONSENSUS_SPECS_TEST_VERSION ?= v1.7.2
 REPO_NAME := consensus-spec-tests
 OUTPUT_DIR := ./$(REPO_NAME)
 
@@ -11,7 +11,7 @@ BLS_OUTPUT_DIR := $(OUTPUT_DIR)/$(BLS_TEST_REPO_NAME)
 BLS_BASE_URL := https://github.com/ethereum/$(BLS_TEST_REPO_NAME)/releases/download/$(BLS_TEST_VERSION)
 
 COMPLIANCE_TEST = comptests
-# v1.7.0 ships no compliance tarball, so take it from the latest release that has one.
+# The compliance handler uses the Fulu and Gloas vectors from this release.
 COMPLIANCE_TEST_VERSION ?= v1.7.0-beta.6
 # The compliance tarball only contains minimal preset vectors. It also contains
 # consensus-specs source directories, so extraction is scoped to the test vectors.

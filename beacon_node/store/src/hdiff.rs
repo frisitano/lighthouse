@@ -26,6 +26,7 @@ pub enum Error {
     Compression(std::io::Error),
     InvalidSszState(ssz::DecodeError),
     InvalidBalancesLength,
+    InvalidValidatorDiffFork,
     LessThanStart(Slot, Slot),
 }
 
@@ -96,6 +97,7 @@ pub enum StorageStrategy {
 /// Hierarchical diff output and working buffer.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct HDiffBuffer {
+    izar: bool,
     state: Vec<u8>,
     balances: Vec<u64>,
     inactivity_scores: Vec<u64>,
@@ -119,7 +121,7 @@ pub struct HDiffBuffer {
 ///   automatically. xdelta3 algorithm showed diff compute and apply times of ~200 ms on a mainnet
 ///   state from Apr 2023 (570k indexes), and a 92kB diff size.
 #[superstruct(
-    variants(V0),
+    variants(V0, V1),
     variant_attributes(derive(Debug, PartialEq, Encode, Decode))
 )]
 #[derive(Debug, PartialEq, Encode, Decode)]
@@ -137,6 +139,7 @@ pub struct HDiff {
     /// validators array manually significantly speeds up the computation of the diff (+10x faster)
     /// and result in the same minimal diff. As the `Validator` record is unlikely to change,
     /// maintaining this extra complexity should be okay.
+    #[superstruct(only(V0))]
     validators_diff: ValidatorsDiff,
     /// `historical_roots` is an unbounded forever growing (after Capella it's
     /// historical_summaries) list of unique roots. This data is pure entropy so there's no point
@@ -170,7 +173,9 @@ pub struct AppendOnlyDiff<T: Encode + Decode> {
 }
 
 impl HDiffBuffer {
-    pub fn from_state<E: EthSpec>(mut beacon_state: BeaconState<E>) -> Self {
+    pub fn from_state<E: EthSpec>(mut beacon_state: BeaconState<E>) -> Result<Self, Error> {
+        // Keep the native Izar registry in the SSZ bytes handled by the generic binary patch.
+        let izar = beacon_state.fork_name_unchecked().izar_enabled();
         let _t = metrics::start_timer(&metrics::STORE_BEACON_HDIFF_BUFFER_FROM_STATE_TIME);
         // Set state.balances to empty list, and then serialize state as ssz
         let balances_list = beacon_state.take_balances();
@@ -182,7 +187,11 @@ impl HDiffBuffer {
             // is post altair, all its items will show up in the diff as is.
             vec![]
         };
-        let validators = beacon_state.take_validators().to_vec();
+        let validators = if izar {
+            vec![]
+        } else {
+            beacon_state.take_validators().to_vec()
+        };
         let historical_roots = std::mem::take(beacon_state.historical_roots_mut()).to_vec();
         let historical_summaries =
             if let Ok(historical_summaries) = beacon_state.historical_summaries_mut() {
@@ -197,20 +206,24 @@ impl HDiffBuffer {
         let state = beacon_state.as_ssz_bytes();
         let balances = balances_list.to_vec();
 
-        HDiffBuffer {
+        Ok(HDiffBuffer {
+            izar,
             state,
             balances,
             inactivity_scores,
             validators,
             historical_roots,
             historical_summaries,
-        }
+        })
     }
 
     pub fn as_state<E: EthSpec>(&self, spec: &ChainSpec) -> Result<BeaconState<E>, Error> {
         let _t = metrics::start_timer(&metrics::STORE_BEACON_HDIFF_BUFFER_INTO_STATE_TIME);
         let mut state =
             BeaconState::from_ssz_bytes(&self.state, spec).map_err(Error::InvalidSszState)?;
+        if state.fork_name_unchecked().izar_enabled() != self.izar {
+            return Err(Error::InvalidValidatorDiffFork);
+        }
 
         state
             .set_balances_from_iter(self.balances.iter().copied())
@@ -223,9 +236,11 @@ impl HDiffBuffer {
                 .map_err(|_| Error::InvalidBalancesLength)?;
         }
 
-        state
-            .set_validators_from_iter(self.validators.iter().cloned())
-            .map_err(|_| Error::InvalidBalancesLength)?;
+        if !self.izar {
+            state
+                .set_validators_from_iter(self.validators.iter().cloned())
+                .map_err(|_| Error::InvalidBalancesLength)?;
+        }
 
         *state.historical_roots_mut() = List::try_from_iter(self.historical_roots.iter().copied())
             .map_err(|_| Error::InvalidBalancesLength)?;
@@ -262,13 +277,25 @@ impl HDiff {
             &target.inactivity_scores,
             config,
         )?;
-        let validators_diff =
-            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
         let historical_roots =
             AppendOnlyDiff::compute(&source.historical_roots, &target.historical_roots)?;
         let historical_summaries =
             AppendOnlyDiff::compute(&source.historical_summaries, &target.historical_summaries)?;
 
+        if target.izar {
+            return Ok(HDiff::V1(HDiffV1 {
+                state_diff,
+                balances_diff,
+                inactivity_scores_diff,
+                historical_roots,
+                historical_summaries,
+            }));
+        }
+        if source.izar {
+            return Err(Error::InvalidValidatorDiffFork);
+        }
+        let validators_diff =
+            ValidatorsDiff::compute(&source.validators, &target.validators, config)?;
         Ok(HDiff::V0(HDiffV0 {
             state_diff,
             balances_diff,
@@ -280,13 +307,21 @@ impl HDiff {
     }
 
     pub fn apply(&self, source: &mut HDiffBuffer, config: &StoreConfig) -> Result<(), Error> {
+        if source.izar && matches!(self, Self::V0(_)) {
+            return Err(Error::InvalidValidatorDiffFork);
+        }
         let source_state = std::mem::take(&mut source.state);
         self.state_diff().apply(&source_state, &mut source.state)?;
         self.balances_diff().apply(&mut source.balances, config)?;
         self.inactivity_scores_diff()
             .apply(&mut source.inactivity_scores, config)?;
-        self.validators_diff()
-            .apply(&mut source.validators, config)?;
+        match self {
+            Self::V0(diff) => diff.validators_diff.apply(&mut source.validators, config)?,
+            Self::V1(_) => {
+                source.validators.clear();
+                source.izar = true;
+            }
+        }
         self.historical_roots().apply(&mut source.historical_roots);
         self.historical_summaries()
             .apply(&mut source.historical_summaries);
@@ -304,7 +339,10 @@ impl HDiff {
             self.state_diff().size(),
             self.balances_diff().size(),
             self.inactivity_scores_diff().size(),
-            self.validators_diff().size(),
+            match self {
+                Self::V0(diff) => diff.validators_diff.size(),
+                Self::V1(_) => 0,
+            },
             self.historical_roots().size(),
             self.historical_summaries().size(),
         ]
@@ -947,6 +985,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn izar_diff_replaces_the_legacy_registry_section() {
+        let config = StoreConfig::default();
+        let mut rng = SmallRng::seed_from_u64(0x19);
+        let historical = HDiffBuffer {
+            izar: false,
+            state: vec![1; 512],
+            balances: vec![32_000_000_000],
+            inactivity_scores: vec![0],
+            validators: vec![rand_validator(&mut rng)],
+            historical_roots: vec![],
+            historical_summaries: vec![],
+        };
+        let izar = HDiffBuffer {
+            izar: true,
+            state: vec![4; 512],
+            validators: vec![],
+            ..historical.clone()
+        };
+        let next = HDiffBuffer {
+            state: vec![5; 512],
+            ..izar.clone()
+        };
+        let mut reconstructed = historical.clone();
+        for (source, target) in [(&historical, &izar), (&izar, &next)] {
+            let bytes = HDiff::compute(source, target, &config)
+                .unwrap()
+                .as_ssz_bytes();
+            assert_eq!(bytes.first().copied(), Some(1));
+            HDiff::from_ssz_bytes(&bytes)
+                .unwrap()
+                .apply(&mut reconstructed, &config)
+                .unwrap();
+            assert_eq!(&reconstructed, target);
+        }
+        assert!(matches!(
+            HDiff::compute(&izar, &historical, &config),
+            Err(Error::InvalidValidatorDiffFork)
+        ));
+    }
+
     // This test checks that the hdiff algorithm doesn't accidentally change between releases.
     // If it does, we need to ensure appropriate backwards compatibility measures are implemented
     // before this test is updated.
@@ -970,6 +1049,7 @@ mod tests {
         let post_historical_summaries = pre_historical_summaries.clone();
 
         let pre_buffer = HDiffBuffer {
+            izar: false,
             state: vec![0, 1, 2, 3, 3, 2, 1, 0],
             balances: pre_balances,
             inactivity_scores: pre_inactivity_scores,
@@ -978,6 +1058,7 @@ mod tests {
             historical_summaries: pre_historical_summaries,
         };
         let post_buffer = HDiffBuffer {
+            izar: false,
             state: vec![0, 1, 3, 2, 2, 3, 1, 1],
             balances: post_balances,
             inactivity_scores: post_inactivity_scores,

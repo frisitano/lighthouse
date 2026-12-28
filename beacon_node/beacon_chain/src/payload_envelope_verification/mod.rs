@@ -437,6 +437,21 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
+    let block_fork = block.fork_name_unchecked();
+    let envelope_fork = envelope.message().fork_name_unchecked();
+    if block_fork != envelope_fork {
+        return Err(EnvelopeError::InconsistentFork(InconsistentFork {
+            fork_at_slot: block_fork,
+            object_fork: envelope_fork,
+        }));
+    }
+    if let (SignedExecutionPayloadEnvelope::Izar(envelope), types::SignedBeaconBlock::Izar(block)) =
+        (envelope, block)
+    {
+        return Ok(execution_layer::NewPayloadRequest::from_izar_envelope(
+            envelope, block,
+        ));
+    }
     let bid = &block
         .message()
         .body()
